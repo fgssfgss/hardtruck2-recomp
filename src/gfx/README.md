@@ -60,6 +60,13 @@ pointer and a host pointer does not fit in a DWORD.
   (`set_active_unit`), and `gl_state_set_tex_parameters` makes sure its
   texture is bound on the active unit first.
 
+- `BeginScene`'s once-per-frame depth clear (`d3d7.c`) ran as a synchronous
+  `gl_thread_call`, right after the previous frame's EndScene and Flip had
+  queued that whole frame to the GL thread, so the game thread waited there
+  for all of it to be drawn: 18% of its time in a race frame, on a desktop
+  GPU. It is recorded into the command buffer now, like an in-scene
+  `Clear(ZBUFFER)`, and replays before the scene's draws.
+
 Diagnostics added for this, all off by default: `HT2_PRESENT_TRACE=1` (each
 present: path, brightness, bound texture and its level-0 size/format; GL
 object create/attach/destroy as `[gl]` lines) and `HT2_PRESENT_RESET=1`

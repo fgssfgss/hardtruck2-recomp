@@ -1,0 +1,65 @@
+From 4dee329fe2571eff22bf16888a0123bb2e139ad7 Mon Sep 17 00:00:00 2001
+From: "Andrii R." <andrii.osinter@buntar.com>
+Date: Sun, 25 Oct 2026 17:30:37 +0200
+Subject: [PATCH 8/8] win32hle: indirect calls skip the dispatch search for
+ imports, and cache it
+
+Every indirect call goes through recomp_lookup: each C++ virtual call,
+and each import (call [IAT]), which paid a whole failed binary search of
+the dispatch table before recomp_lookup_import found it. Hard Truck 2
+makes ~10 million import calls loading a race; its table is 16,830
+entries, ~15 probes across 270 KB.
+
+Synthetic import VAs (SHIM_BASE and up, where no image is) now return at
+once, and a 16K-entry direct-mapped cache sits in front of the search.
+Only the thread holding the machine looks up, so it needs no lock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/win32hle/host_lite.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/runtime/win32hle/host_lite.c b/runtime/win32hle/host_lite.c
+index 909e268..b09f829 100644
+--- a/runtime/win32hle/host_lite.c
++++ b/runtime/win32hle/host_lite.c
+@@ -182,11 +182,27 @@ void hle_yield(void) {
+ /* ------------------------------------------------------------- dispatch
+  * recomp_lookup searches the generated dispatch table (declared extern in
+  * recomp_types.h; defined by the lifted program, or the selftest). */
++/* Every indirect call comes through here: each C++ virtual call, and each
++ * import (call [IAT]), which used to pay a whole failed search before
++ * recomp_lookup_import found it. Imports live at SHIM_BASE and up, where no
++ * image is, so they are turned away at once; the rest go through a
++ * direct-mapped cache in front of the search (16,830 entries in Hard Truck 2,
++ * ~15 probes across 270 KB each time). Only the thread holding the machine
++ * looks up, so the cache needs no lock. */
++#define SHIM_BASE  0x7F000000u
++#define LOOKUP_CACHE 16384u
++static struct { uint32_t va; recomp_func_t fn; } g_lookup_cache[LOOKUP_CACHE];
+ recomp_func_t recomp_lookup(uint32_t va) {
++    if (va >= SHIM_BASE) return NULL;
++    uint32_t slot = ((va >> 2) ^ (va >> 16)) & (LOOKUP_CACHE - 1);
++    if (g_lookup_cache[slot].va == va && g_lookup_cache[slot].fn) return g_lookup_cache[slot].fn;
+     uint32_t lo = 0, hi = recomp_dispatch_count;
+     while (lo < hi) {
+         uint32_t mid = lo + (hi - lo) / 2, m = recomp_dispatch_table[mid].address;
+-        if (m == va) return recomp_dispatch_table[mid].func;
++        if (m == va) {
++            g_lookup_cache[slot].va = va, g_lookup_cache[slot].fn = recomp_dispatch_table[mid].func;
++            return recomp_dispatch_table[mid].func;
++        }
+         if (m < va) lo = mid + 1; else hi = mid;
+     }
+     return NULL;
+@@ -195,7 +211,6 @@ recomp_func_t recomp_lookup_manual(uint32_t va) { (void)va; return NULL; }
+ 
+ /* --------------------------------------------------------- shim registry
+  * Each shim gets a synthetic VA in a reserved range that no real image uses. */
+-#define SHIM_BASE  0x7F000000u
+ #define SHIM_STEP  16u
+ #define MAX_SHIMS  2048
+ static struct { const char *name; recomp_func_t fn; uint32_t va; } g_shim[MAX_SHIMS];
+-- 
+2.55.0
+

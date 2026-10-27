@@ -41,6 +41,8 @@ model         = "lift32"        # global-register model, runtime/recomp32
 out_dir       = "gen"           # generated C, gitignored
 split         = 400             # functions per recomp_NNNN.c
 precise_carry = true            # adc/sbb read the lazy carry (see lift32.py)
+x87_cache = true                # x87 stack values in C locals per straight-line run (pcrecomp tools/lift/x87cache.py;
+                                # needs the build's HT2_X87_WINDOW and HT2_LOCAL_REGS, which are ON)
 names         = "work/names.json"   # VA -> name comments (RTTI, Ghidra, ...)
 overrides     = "config/overrides.txt"  # VA -> hand-written replacement
 exclude       = "config/exclude.txt"    # VA -> "not code", lifted as an abort

@@ -49,7 +49,8 @@ static void to_game(int x, int y, int *gx, int *gy) {
  * milliseconds since the window opened:
  *     HT2_INPUT="3000:click:90,395;9000:key:13;12000:move:400,300"
  * click = move there, left button down and up; key = a virtual key's down
- * and up (13 = VK_RETURN, 27 = VK_ESCAPE). Each step runs once, in order. */
+ * and up (13 = VK_RETURN, 27 = VK_ESCAPE); down / up = only one of them, to
+ * hold a key (38 = VK_UP drives the truck). Each step runs once, in order. */
 static struct { uint32_t at; char what; int a, b; } g_script[64];
 static int g_script_n, g_script_next;
 static uint32_t g_t0;
@@ -77,6 +78,8 @@ static void script_step(void) {
                   hle_input_mouse(WM_LBUTTONUP, a, b); break;
         case 'm': hle_input_mouse(WM_MOUSEMOVE, a, b); break;
         case 'k': hle_input_key(1, (uint32_t)a, 0); hle_input_key(0, (uint32_t)a, 0); break;
+        case 'd': hle_input_key(1, (uint32_t)a, 0); break;
+        case 'u': hle_input_key(0, (uint32_t)a, 0); break;
         }
         fprintf(stderr, "[gfx] HT2_INPUT step %d at %u ms\n", g_script_next, now);
         g_script_next++;

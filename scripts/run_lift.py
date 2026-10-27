@@ -28,6 +28,7 @@ import collections
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -147,10 +148,29 @@ def pcrecomp_rev():
         return "?"
 
 
+def local_regs(code):
+    """What pcrecomp's generate.py adds to a body for RECOMP_LOCAL_REGS: the
+    registers loaded into locals on entry (RECOMP_REGS_LOCALS), and written
+    back on every way out (RECOMP_REGS_OUT before each return and at the
+    closing brace). Calls, tail calls and yields write them back already.
+    Both macros are empty unless the build defines RECOMP_LOCAL_REGS
+    (CMakeLists.txt, HT2_LOCAL_REGS)."""
+    code = code.replace("    RECOMP_ENTER(", "    RECOMP_REGS_LOCALS\n    RECOMP_ENTER(", 1)
+    code = re.sub(r"\breturn;", "{ RECOMP_REGS_OUT(); return; }", code)
+    head, brace, tail = code.rpartition("}")
+    return head + "    RECOMP_REGS_OUT();\n" + brace + tail
+
+
 def cmd_lift(only=None):
     import pefile
     from lift32 import Lifter
+    import x87cache
     L = CFG["lift"]
+    # Bisecting a bad x87cache rewrite: HT2_X87_CACHE_ONLY=lo-hi (hex VAs)
+    # applies the pass to those functions only.
+    x87_lo, x87_hi = 0, 0xFFFFFFFF
+    if os.environ.get("HT2_X87_CACHE_ONLY"):
+        x87_lo, x87_hi = (int(v, 16) for v in os.environ["HT2_X87_CACHE_ONLY"].split("-"))
     info = analyze_pe(EXE)
     iat = build_iat_map(info)
     pe = pefile.PE(EXE, fast_load=True)
@@ -213,7 +233,9 @@ def cmd_lift(only=None):
                         f"void sub_{a:08X}(void) {{ RECOMP_UNIMPL(0x{a:08X}u, \"excluded: not code\"); }}")
                 stats["excluded"] += 1
             else:
-                code = lifter.lift_function(rebuild(md, img, base, fd))
+                code = local_regs(lifter.lift_function(rebuild(md, img, base, fd)))
+                if L.get("x87_cache") and x87_lo <= a <= x87_hi:
+                    code = x87cache.rewrite(code)
         except Exception as ex:  # noqa: BLE001 -- one bad function must not stop the lift
             failed.append((f"0x{a:08X}", repr(ex)))
             code = (f"/* LIFT FAILED: {ex!r} */\n"

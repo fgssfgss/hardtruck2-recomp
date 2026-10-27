@@ -78,7 +78,7 @@ port/                the PortMaster port: launcher, gptokeyb map, port.json (its
 docs/
   STATUS.md          milestones, numbers, what's next
   HOST.md            the runtime design: the COM bridge, window, input
-patches/pcrecomp/    our pcrecomp patches (0001-0004, see its README.md)
+patches/pcrecomp/    our pcrecomp patches (0001-0008, see its README.md)
 tests/               (empty) shim tests go here
 game -> ~/.wine/drive_c/HardTruck2     symlink, gitignored
 work/                recon + catalog + Ghidra project, gitignored
@@ -133,6 +133,7 @@ hangs in `SDL_CreateWindow` (XWayland never maps the window), so use
 | `HT2_PRESENT_RESET=1` | forget the GL state cache before each present (diagnostic) |
 
 | `HT2_NO_MUSIC=1` | quartz loads nothing |
+| `HT2_PROFILE=FILE` (`_DELAY=60`, `_SECONDS=30`, `_HZ=1000`) | built-in sampling profiler (`src/host/profiler.c`), for the device: per-thread CPU samples with PC, caller and the guest function, written to FILE when the time is up. `scripts/profile_report.py FILE --bin build-aarch64/ht2` (the unstripped twin of the shipped binary) |
 
 
 The game's own diagnostics are the best first look: `game/warn.log` (its
@@ -162,7 +163,14 @@ Useful while iterating:
   as comments above lifted functions.
 - win32hle env switches: `HLE_FILETRACE=1` (file opens), and the
   `win32hle_trace` global (every import, by name).
-- Headless runs: `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy`.
+- Headless runs: `SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy` (renders).
+  The offscreen surface keeps the first mode's size (640x480): set
+  `LONGROAD2_TARGET_RESOLUTION=1024x768` or race frame dumps look broken.
+- Speed: `LONGROAD2_PERF_TRACE=1` prints one line per frame; its
+  `unaccounted` is the game's own (lifted) code, `total` the renderer.
+  `docs/STATUS.md`, "Performance", has the method and the numbers.
+- CMake options: `HT2_X87_WINDOW` (pcrecomp 0006) and `HT2_LOCAL_REGS` are
+  ON; turn one OFF to tell whether a bug comes from it.
 
 ## How the pieces fit
 

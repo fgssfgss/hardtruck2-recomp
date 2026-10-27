@@ -1,6 +1,6 @@
 # Status
 
-As of 2026-10-24: pcrecomp `944e296` with `patches/pcrecomp/0001-0005`, and
+As of 2026-10-25: pcrecomp `944e296` with `patches/pcrecomp/0001-0008`, and
 LongRoad2's renderer at `bc5fd1d`.
 
 ## Milestones
@@ -57,6 +57,54 @@ And after it:
     "already bound", and it never got storage. Fixed in src/gfx (see its
     README). Found headless with `SDL_VIDEODRIVER=offscreen` and
     `HT2_PRESENT_TRACE=1`.
+
+## Performance
+
+The RK3326 (4x Cortex-A35, Mali-G31) ran the first port about as slowly as
+LongRoad2 under box86, and loads were very slow. Measured on the desktop
+(x86-64), headless, the scripted run into a race: `LONGROAD2_PERF_TRACE=1`
+per frame, HT2_TRACE call counts, and gdb stack samples of the main thread
+(perf's call graphs are refused here, but flat `perf record -e cycles:u`
+works; on the device, `HT2_PROFILE`).
+
+What a race frame is: ~250 draws, ~1,600 render/texture-stage states, 326
+SetTransforms. Of 13.6 ms, the renderer was 3.0 ms and the game's own lifted
+code 10.6 ms: the CPU side is the problem, and an A35 is many times slower.
+
+| change (2026-10-25) | game code / race frame | load after New Game |
+|---|---|---|
+| before | 10.74 ms | 9.73 s |
+| x87 stack as a sliding window (pcrecomp 0006): `fp_push`/`fp_pop` shifted 16 values each, ~40% of the samples | 7.48 ms | |
+| waits sleep instead of polling (0007), import/dispatch lookup cache (0008) | 7.48 ms | 7.11 s |
+| BeginScene's depth clear no longer waits for the GL thread (src/gfx): 18% of samples | 7.21 ms | 6.95 s |
+| registers in locals (`RECOMP_LOCAL_REGS`, `HT2_LOCAL_REGS`) | 6.96 ms | 6.45 s |
+
+`-O2` for the lifted code: no change (7.03 ms), 5% bigger, so `-O1` stays.
+The waits, the lookup cache, the async clear and local registers count for
+more on the device than here: an in-order A35 with a small cache pays for
+every reload and table probe that this desktop hides, and a Mali-G31 makes
+the GL thread far slower, which the synchronous clear made the game wait for.
+
+Loading: 10 million imports (5.2M Enter/LeaveCriticalSection, 1.35M
+HeapAlloc/Free, 0.7M each TlsGetValue/Get/SetLastError: the MSVC CRT's locks
+and per-thread data) and 3.3M timeGetTime calls. Those are a time-boxed work
+queue (FUN_0060c660: items for 2 ms, then until the tick), real work.
+
+Next, in order:
+
+1. Numbers from the device: `LONGROAD2_PERF_TRACE=1` in the launcher, a race
+   in `log.txt`. Only that says whether the A35 is short of CPU (the
+   `unaccounted` column) or the Mali of fill rate (`total`, `present`).
+2. x87 in locals: the stack is still memory (`g_stp`, reloaded after every
+   guest store). The lifter knows the stack depth inside a block, so it can
+   keep st(0..n) in C locals there and spill at calls and block ends. It is
+   most of what is left in the samples (18%). A lift32 change, with difftest.
+3. If the GPU is the limit: draw the 3D at the screen's size (640x480 is 2.6x
+   fewer pixels than 1024x768), in the renderer or through the game's own
+   resolution setting.
+4. Cheap imports: the CRT's critical sections and TlsGetValue are a few
+   instructions each but go through ICALL, the lookup, shim_entry and the
+   name bookkeeping. Calls through the IAT could bind straight to the shim.
 
 ## Numbers
 

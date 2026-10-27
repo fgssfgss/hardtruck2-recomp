@@ -1,0 +1,306 @@
+From 92a678aca6fc7c25bd5a7caf14fcaf82ef6d00d8 Mon Sep 17 00:00:00 2001
+From: "Andrii R." <andrii.osinter@buntar.com>
+Date: Sun, 25 Oct 2026 17:30:37 +0200
+Subject: [PATCH 6/8] recomp32: the x87 stack as a sliding window
+ (RECOMP_X87_WINDOW)
+
+The lifted x87 stack keeps st(0) at g_st[0], so every push and pop
+shifted all eight slots and their int64 shadows: 32 moves through
+memory per fld or fstp. Hard Truck 2 spent ~40% of a race frame's game
+code in those two helpers.
+
+With RECOMP_X87_WINDOW, _st is a pointer (g_stp) into a longer buffer:
+st(i) is still _st[i], so the lifted code reads the same, and a push or
+pop moves the pointer, as the hardware's TOP does. Leaked pushes or pops
+walk the window towards an end, where fp_rehome moves the 8 live slots
+back home. Opt-in: a runtime must save and restore the stack through
+RECOMP_X87_SAVE / RECOMP_X87_LOAD, which win32hle's thread switch now
+does (and it now keeps each thread's int64 shadows too, in either mode).
+
+Hard Truck 2, race frame on x86-64: game code 10.7 -> 7.5 ms.
+x87_selftest checks both models against the shifting reference;
+build_selftests.sh takes HLE_DEFS for the defines a project builds with.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/recomp32/recomp_types.h     |  66 ++++++++++++++++++
+ runtime/win32hle/build_selftests.sh |   5 +-
+ runtime/win32hle/host_lite.c        |  15 +++-
+ runtime/win32hle/x87_selftest.c     | 104 ++++++++++++++++++++++++++++
+ 4 files changed, 186 insertions(+), 4 deletions(-)
+ create mode 100644 runtime/win32hle/x87_selftest.c
+
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index 101d8ab..613e17e 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -58,6 +58,24 @@ extern double   g_st[8];
+ extern int      g_fp_top;
+ extern uint16_t g_fpu_cw;
+ 
++#ifdef RECOMP_X87_WINDOW
++/* RECOMP_X87_WINDOW: the stack as a window sliding over a longer buffer.
++ * g_stp points at st(0), and st(i) is g_stp[i], so the lifted `_st[i]`
++ * reads the same. A push moves the window down one slot and a pop moves it
++ * up, which is what the hardware's TOP does, instead of shifting all eight
++ * slots (and their int64 shadows) on every fld and fstp: 32 moves through
++ * memory per push or pop. Hard Truck 2 spent ~40% of a race frame's game
++ * code in those two shifts. Code that leaks pushes or pops only walks the
++ * window towards an end, where fp_rehome moves the 8 live slots back home.
++ * Only runtimes that save and restore the stack through RECOMP_X87_SAVE /
++ * RECOMP_X87_LOAD (win32hle) can turn it on. */
++#define RECOMP_X87_SPAN 1024
++#define RECOMP_X87_HOME 512
++extern double  g_stbuf[RECOMP_X87_SPAN + 8];
++extern int64_t g_sti64buf[RECOMP_X87_SPAN + 8];
++extern double *g_stp;
++#endif
++
+ /* The arithmetic flags a function RETURNS with. The lazy flag state is local
+  * to each lifted function, but assembly and the CRT return results in flags:
+  * MSVC's sin/cos call a helper that returns ZF = "argument is Inf/NaN", and
+@@ -132,7 +150,11 @@ extern const uint32_t recomp_dispatch_count;
+ #endif
+ #ifdef RECOMP_GENERATED_CODE
+ /* x87 FPU stack is global; _fpu_cmp stays per-function (set+used within one fn) */
++#ifdef RECOMP_X87_WINDOW
++#define _st g_stp
++#else
+ #define _st g_st
++#endif
+ #define _fp_top g_fp_top
+ #define _fpu_cw g_fpu_cw
+ /* MMX file is global too. The lifter emits _mm[n] (see lift32.MMX_REGS), so the
+@@ -986,6 +1008,49 @@ static inline uint32_t sse_cmp_pred(double a, double b, int p) {
+ #else
+ #define RECOMP_SHARED_DATA __attribute__((weak))
+ #endif
++#ifdef RECOMP_X87_WINDOW
++RECOMP_SHARED_DATA double  g_stbuf[RECOMP_X87_SPAN + 8];
++RECOMP_SHARED_DATA int64_t g_sti64buf[RECOMP_X87_SPAN + 8];
++RECOMP_SHARED_DATA double *g_stp = g_stbuf + RECOMP_X87_HOME;
++/* Each slot's shadow sits at the same offset in its own buffer. */
++#define g_st_i64 (g_sti64buf + (g_stp - g_stbuf))
++
++/* The window has reached an end of the buffer: move the 8 live slots home. */
++static __attribute__((noinline, cold)) void fp_rehome(void) {
++    double v[8]; int64_t q[8];
++    memcpy(v, g_stp, sizeof v); memcpy(q, g_st_i64, sizeof q);
++    g_stp = g_stbuf + RECOMP_X87_HOME;
++    memcpy(g_stp, v, sizeof v); memcpy(g_st_i64, q, sizeof q);
++}
++
++/* Push: the old st(7) falls off the window, as the fixed-array model drops it. */
++static inline void fp_push_impl(double* st, int* top, double val) {
++    (void)st;
++    if (__builtin_expect(g_stp == g_stbuf, 0)) fp_rehome();
++    g_stp--;
++    g_stp[0] = val;
++    g_st_i64[0] = 0;
++    (*top)++;
++}
++
++/* Pop: the slot coming into st(7) reads as empty (0.0), as before. */
++static inline double fp_pop_impl(double* st, int* top) {
++    (void)st;
++    double val = g_stp[0];
++    g_stp++;
++    g_stp[7] = 0.0;
++    g_st_i64[7] = 0;
++    if (__builtin_expect(g_stp == g_stbuf + RECOMP_X87_SPAN, 0)) fp_rehome();
++    (*top)--;
++    return val;
++}
++
++/* For a runtime switching threads: the 8 live slots and their shadows. */
++#define RECOMP_X87_SAVE(st8, q8) do { memcpy((st8), g_stp, 8 * sizeof(double)); \
++    memcpy((q8), g_st_i64, 8 * sizeof(int64_t)); } while (0)
++#define RECOMP_X87_LOAD(st8, q8) do { g_stp = g_stbuf + RECOMP_X87_HOME; \
++    memcpy(g_stp, (st8), 8 * sizeof(double)); memcpy(g_st_i64, (q8), 8 * sizeof(int64_t)); } while (0)
++#else
+ RECOMP_SHARED_DATA int64_t g_st_i64[8] = {0};
+ 
+ static inline void fp_push_impl(double* st, int* top, double val) {
+@@ -1004,6 +1069,7 @@ static inline double fp_pop_impl(double* st, int* top) {
+     (*top)--;
+     return val;
+ }
++#endif
+ 
+ #define fp_push(val) fp_push_impl(_st, &_fp_top, (val))
+ #define fp_pop()     fp_pop_impl(_st, &_fp_top)
+diff --git a/runtime/win32hle/build_selftests.sh b/runtime/win32hle/build_selftests.sh
+index 3186711..7d80cee 100755
+--- a/runtime/win32hle/build_selftests.sh
++++ b/runtime/win32hle/build_selftests.sh
+@@ -5,7 +5,8 @@
+ # (flat). HLE_BASED=1, or any macOS host, builds 64-bit instead, with the
+ # guest's 4 GB as one block in the host (based; guest_mem.c), and
+ # HLE_MEM_BASE=0x100000000000ull puts that block at a fixed address (the lift's
+-# RECOMP_MEM_BASE). Needs SDL2 and
++# RECOMP_MEM_BASE). HLE_DEFS adds defines to every file, as a project's build
++# would: HLE_DEFS=-DRECOMP_X87_WINDOW for the sliding x87 stack. Needs SDL2 and
+ # SDL2_ttf for the target (README; on a Mac, Homebrew's sdl2 and sdl2_ttf).
+ set -u
+ cd "$(dirname "$0")"
+@@ -26,7 +27,7 @@ fail=0
+ for t in *_selftest.c; do
+   exe=$TMP/${t%.c}
+   # shellcheck disable=SC2086  # CORE, ARCH and LIBS are lists
+-  if $CC $ARCH -O1 -Wall -Wno-unused-function -Wno-unused-but-set-variable -I../recomp32 -I. $CORE "$t" $LIBS -lpthread -lm -o "$exe"; then
++  if $CC $ARCH ${HLE_DEFS:-} -O1 -Wall -Wno-unused-function -Wno-unused-but-set-variable -I../recomp32 -I. $CORE "$t" $LIBS -lpthread -lm -o "$exe"; then
+     if SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy "$exe" > "$exe.out" 2>&1; then echo "ok    $t"; else echo "FAIL  $t"; tail -5 "$exe.out"; fail=1; fi
+   else
+     echo "BUILD FAIL  $t"; fail=1
+diff --git a/runtime/win32hle/host_lite.c b/runtime/win32hle/host_lite.c
+index 3ca7c1a..909e268 100644
+--- a/runtime/win32hle/host_lite.c
++++ b/runtime/win32hle/host_lite.c
+@@ -77,6 +77,7 @@ static void mach_take(void) {
+ typedef struct {
+     uint32_t eax, ecx, edx, esp, ebx, esi, edi, ebp, fs, cur;
+     double   st[8];
++    int64_t  st_i64[8];
+     int      fp_top;
+     uint16_t fpu_cw;
+     uint64_t mm[8];
+@@ -86,14 +87,24 @@ static void regs_save(regs_t *r) {
+     r->eax=g_eax; r->ecx=g_ecx; r->edx=g_edx; r->esp=g_esp;
+     r->ebx=g_ebx; r->esi=g_esi; r->edi=g_edi; r->ebp=g_ebp;
+     r->fs=g_fs_base; r->cur=g_cur_func;
+-    memcpy(r->st, g_st, sizeof g_st); r->fp_top=g_fp_top; r->fpu_cw=g_fpu_cw;
++#ifdef RECOMP_X87_WINDOW
++    RECOMP_X87_SAVE(r->st, r->st_i64);
++#else
++    memcpy(r->st, g_st, sizeof g_st); memcpy(r->st_i64, g_st_i64, sizeof r->st_i64);
++#endif
++    r->fp_top=g_fp_top; r->fpu_cw=g_fpu_cw;
+     memcpy(r->mm, g_mm, sizeof g_mm);
+ }
+ static void regs_load(const regs_t *r) {
+     g_eax=r->eax; g_ecx=r->ecx; g_edx=r->edx; g_esp=r->esp;
+     g_ebx=r->ebx; g_esi=r->esi; g_edi=r->edi; g_ebp=r->ebp;
+     g_fs_base=r->fs; g_cur_func=r->cur;
+-    memcpy(g_st, r->st, sizeof g_st); g_fp_top=r->fp_top; g_fpu_cw=r->fpu_cw;
++#ifdef RECOMP_X87_WINDOW
++    RECOMP_X87_LOAD(r->st, r->st_i64);
++#else
++    memcpy(g_st, r->st, sizeof g_st); memcpy(g_st_i64, r->st_i64, sizeof r->st_i64);
++#endif
++    g_fp_top=r->fp_top; g_fpu_cw=r->fpu_cw;
+     memcpy(g_mm, r->mm, sizeof g_mm);
+ }
+ 
+diff --git a/runtime/win32hle/x87_selftest.c b/runtime/win32hle/x87_selftest.c
+new file mode 100644
+index 0000000..8c66f53
+--- /dev/null
++++ b/runtime/win32hle/x87_selftest.c
+@@ -0,0 +1,104 @@
++/*
++ * x87_selftest.c - the lifted x87 stack (recomp_types.h) against a reference.
++ *
++ * The reference is the original model: st[0] is the top, a push shifts every
++ * slot down and drops st(7), a pop shifts up and leaves st(7) empty (0.0), and
++ * each slot carries the int64 shadow of a `fild qword`. Built either way
++ * (build_selftests.sh, HLE_DEFS=-DRECOMP_X87_WINDOW for the sliding window),
++ * the stack must read the same after every operation, including across the
++ * window's trips back home when pushes or pops leak, and through the save and
++ * load a thread switch does.
++ */
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "win32hle.h"
++
++const recomp_dispatch_entry_t recomp_dispatch_table[] = { { 0, 0 } };   /* no lifted code here */
++const uint32_t recomp_dispatch_count = 0;
++
++#ifdef RECOMP_X87_WINDOW
++#define ST(i) g_stp[i]
++#else
++#define ST(i) g_st[i]
++#endif
++
++static double  ref[8];
++static int64_t refq[8];
++static int fails;
++
++static void ref_push(double v, int64_t q) {
++    for (int i = 7; i > 0; i--) ref[i] = ref[i - 1], refq[i] = refq[i - 1];
++    ref[0] = v, refq[0] = q;
++}
++static double ref_pop(void) {
++    double v = ref[0];
++    for (int i = 0; i < 7; i++) ref[i] = ref[i + 1], refq[i] = refq[i + 1];
++    ref[7] = 0.0, refq[7] = 0;
++    return v;
++}
++static int same(void) {
++    for (int i = 0; i < 8; i++) if (ST(i) != ref[i] || g_st_i64[i] != refq[i]) return 0;
++    return 1;
++}
++static void ok(const char *what, int cond) {
++    printf("%s  %s\n", cond ? "ok  " : "FAIL", what);
++    if (!cond) fails++;
++}
++
++/* One random operation on both stacks; bias > 0 leans to pushes, < 0 to pops. */
++static int step(int bias) {
++    int r = rand() % 100 + bias;
++    if (r < 30) {                                    /* pop, and the value it gave */
++        double a = fp_pop_impl(g_st, &g_fp_top), b = ref_pop();
++        if (a != b) return 0;
++    } else if (r < 40) {                             /* fxch st(i) */
++        int i = 1 + rand() % 7;
++        double t = ST(0); ST(0) = ST(i); ST(i) = t;
++        int64_t q = g_st_i64[0]; g_st_i64[0] = g_st_i64[i]; g_st_i64[i] = q;
++        t = ref[0]; ref[0] = ref[i]; ref[i] = t;
++        q = refq[0]; refq[0] = refq[i]; refq[i] = q;
++    } else if (r < 50) {                             /* fstp st(i): store, then pop */
++        int i = 1 + rand() % 7;
++        ST(i) = ST(0); g_st_i64[i] = g_st_i64[0]; fp_pop_impl(g_st, &g_fp_top);
++        ref[i] = ref[0]; refq[i] = refq[0]; ref_pop();
++    } else if (r < 60) {                             /* fadd st(0), st(i) */
++        int i = rand() % 8;
++        ST(0) += ST(i); ref[0] += ref[i];
++    } else if (r < 70) {                             /* fild qword: a shadowed push */
++        int64_t q = ((int64_t)rand() << 32) | (uint32_t)rand();
++        fp_push_impl(g_st, &g_fp_top, (double)q); g_st_i64[0] = q;
++        ref_push((double)q, q);
++    } else {                                         /* fld */
++        double v = (double)(rand() % 100000) / 7.0;
++        fp_push_impl(g_st, &g_fp_top, v); ref_push(v, 0);
++    }
++    return same();
++}
++
++int main(void) {
++    srand(12345);
++    int good = 1;
++    for (int n = 0; n < 200000 && good; n++) good = step(0);
++    ok("200,000 mixed operations read as the shifting stack does", good);
++
++    good = 1;                                        /* leaking pushes: past the window's low end */
++    for (int n = 0; n < 5000 && good; n++) good = step(40);
++    ok("5,000 push-heavy operations (leaks downwards)", good);
++    good = 1;                                        /* leaking pops: past the high end */
++    for (int n = 0; n < 8000 && good; n++) good = step(-40);
++    ok("8,000 pop-heavy operations (leaks upwards)", good);
++
++#ifdef RECOMP_X87_WINDOW
++    /* A thread switch saves the 8 live slots, another thread runs, and the
++     * load puts them back (with the window home again). */
++    for (int i = 0; i < 5; i++) { double v = 1.5 * i; fp_push_impl(g_st, &g_fp_top, v); ref_push(v, 0); }
++    double st8[8]; int64_t q8[8];
++    RECOMP_X87_SAVE(st8, q8);
++    for (int i = 0; i < 700; i++) fp_push_impl(g_st, &g_fp_top, -1.0);
++    RECOMP_X87_LOAD(st8, q8);
++    ok("RECOMP_X87_SAVE / RECOMP_X87_LOAD round-trip", same() && g_stp == g_stbuf + RECOMP_X87_HOME);
++#endif
++    return fails != 0;
++}
+-- 
+2.55.0
+

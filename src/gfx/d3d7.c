@@ -1155,8 +1155,14 @@ uint32_t WINAPI d3d_device7_BeginScene(void *self)
        game that already calls Clear(D3DCLEAR_ZBUFFER) itself (a
        redundant, immediately-overwritten extra clear, not a behavior
        change) while fixing exactly this game's real, evidenced gap. */
+    /* hardtruck2-recomp: recorded, as a Clear(ZBUFFER) the game made first
+       thing in the scene would be, not run now. clear_execute_now is a
+       synchronous gl_thread_call, and BeginScene comes right after the
+       previous frame's EndScene/Flip queued that whole frame to the GL
+       thread: the game thread waited here for all of it to be drawn, 18% of
+       its race-frame time on a desktop and more on a slow GPU. */
     if (!g_depth_cleared_this_frame) {
-        clear_execute_now(dev, 0, NULL, D3DCLEAR_ZBUFFER, 0, 0x3F800000u /* 1.0f */, 0);
+        cmdbuf_record_clear(dev, 0, NULL, D3DCLEAR_ZBUFFER, 0, 0x3F800000u /* 1.0f */, 0);
         g_depth_cleared_this_frame = 1;
     }
     return DD_OK;

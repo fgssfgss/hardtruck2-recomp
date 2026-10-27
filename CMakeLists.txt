@@ -57,6 +57,12 @@ else()
   endif()
   set(MEM_DEFS RECOMP_MEM_BASE=${HT2_MEM_BASE})
 endif()
+# The x87 stack as a sliding window (pcrecomp patch 0006): O(1) push and pop.
+# The lifted code and win32hle must agree on it, so it rides with MEM_DEFS.
+option(HT2_X87_WINDOW "x87 stack as a sliding window (fast), not a shifted array" ON)
+if(HT2_X87_WINDOW)
+  list(APPEND MEM_DEFS RECOMP_X87_WINDOW)
+endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
@@ -75,6 +81,14 @@ add_library(ht2_gen STATIC ${GEN_SOURCES}
             gen/recomp_dispatch.c gen/recomp_imports.c)
 target_include_directories(ht2_gen PRIVATE gen "${RT32}")
 target_compile_definitions(ht2_gen PRIVATE ${MEM_DEFS})
+# Each lifted function holds the eight registers in C locals, so they can live
+# in host registers instead of being reloaded from the globals after every
+# guest memory store (pcrecomp RECOMP_LOCAL_REGS; run_lift.py emits the
+# load and write-backs, which are empty without it).
+option(HT2_LOCAL_REGS "lifted code keeps the x86 registers in locals" ON)
+if(HT2_LOCAL_REGS)
+  target_compile_definitions(ht2_gen PRIVATE RECOMP_LOCAL_REGS)
+endif()
 # Generated code: warnings are noise, and -O2 over 3.7M lines buys little at
 # bring-up for a lot of build time. -fno-strict-aliasing: guest memory is
 # accessed through every width at once.
@@ -108,6 +122,7 @@ target_compile_options(ht2_gfx PRIVATE -O2 -Wno-cast-function-type -fno-strict-a
 # ---- this project ----------------------------------------------------------
 add_executable(ht2
   src/host/main.c
+  src/host/profiler.c
   src/shims/misc.c
   src/shims/com_bridge.c
   src/shims/ddraw7.c
@@ -126,6 +141,6 @@ target_link_directories(ht2 PRIVATE ${SDL2_LIBRARY_DIRS} ${SDL2TTF_LIBRARY_DIRS}
                         ${MPG123_LIBRARY_DIRS})
 target_link_libraries(ht2 PRIVATE ht2_gfx win32hle ht2_gen win32hle
                       ${SDL2_LIBRARIES} ${SDL2TTF_LIBRARIES} ${GLES_LIBRARIES} ${MPG123_LIBRARIES}
-                      Threads::Threads m dl)
+                      Threads::Threads m dl rt)
 
 

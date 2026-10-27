@@ -21,15 +21,28 @@
 #include "win32hle.h"
 #include "host.h"
 #include "ht2_shims.h"
+#include "profiler.h"
+
+/* A build with -fprofile-generate (-DHT2_PGO, docs/STATUS.md "Performance")
+ * writes its profile from exit(), and the game leaves through ExitProcess,
+ * which ends with _exit: so dump it on the way out. */
+#ifdef HT2_PGO
+extern void __gcov_dump(void);
+static void dump_profile(int code) { (void)code; __gcov_dump(); }
+#endif
 
 int main(int argc, char **argv) {
     const char *game = getenv("HT2_GAME");
+#ifdef HT2_PGO
+    hle_on_exit = dump_profile;
+#endif
     int i = 1;
     for (; i < argc; i++) {
         if (!strcmp(argv[i], "--game") && i + 1 < argc) game = argv[++i];
         else if (!strcmp(argv[i], "--")) { i++; break; }
         else { fprintf(stderr, "usage: %s [--game DIR] [-- game args...]\n", argv[0]); return 64; }
     }
+    ht2_profiler_start();          /* HT2_PROFILE=FILE: before the chdir, so FILE is ours */
     char root[PATH_MAX];
     if (!realpath(game ? game : "game", root)) {
         fprintf(stderr, "[ht2] game directory %s not found (--game or $HT2_GAME)\n",
