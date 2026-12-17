@@ -14,6 +14,8 @@ What it prints:
   - for the main thread, the lifted guest function it was in (g_cur_func),
     which names the game code behind time spent in shims, libc or the driver
   - for the main thread's samples outside ht2, the caller in ht2 (aarch64 LR)
+  - with call chains (a build with -DHT2_FRAME_POINTERS=ON): inclusive time per
+    function on the main thread, and with --focus FN its callers and callees
 """
 import argparse
 import bisect
@@ -54,6 +56,8 @@ def main():
     ap.add_argument("profile")
     ap.add_argument("--bin", default=os.path.join(ROOT, "build-aarch64", "ht2"))
     ap.add_argument("--top", type=int, default=40)
+    ap.add_argument("--focus", action="append", default=[],
+                    help="function (e.g. sub_005DB5C0): its callers and callees, inclusive")
     a = ap.parse_args()
 
     addrs, names = load_symbols(a.bin)
@@ -85,7 +89,8 @@ def main():
             elif p[0] == "thread":
                 threads[int(p[1])] = " ".join(p[2:])
             elif p[0] == "s" and len(p) >= 5:
-                samples.append((int(p[1]), p[2], p[3], p[4]))
+                chain = tuple(p[6:]) if len(p) > 5 and p[5] == "|" else ()
+                samples.append((int(p[1]), p[2], p[3], p[4], chain))
     if not samples:
         sys.exit("no samples in %s" % a.profile)
     if exe != "ht2" and not exe.startswith("ht2"):
@@ -127,6 +132,52 @@ def main():
         table("main thread, samples outside ht2: module <- caller in ht2 (LR)",
               collections.Counter("%s <- %s" % (sym(s[2]), sym(s[3])) for s in outside),
               M, a.top)
+
+
+    # Call chains: the PC's function, then one per return address (minus one,
+    # so a call at the end of a function is not taken for the next one).
+    chained = [s for s in main_s if s[4]]
+    if not chained:
+        return
+    def retsym(loc):
+        mod, _, off = loc.rpartition("+")
+        return sym("%s+%x" % (mod, int(off, 16) - 1))
+    def label(fn):
+        if fn.startswith("sub_"):
+            try:
+                n = guest.get(int(fn[4:], 16))
+            except ValueError:
+                n = None
+            if n:
+                return "%s [%s]" % (fn, n)
+        return fn
+    stacks = [[sym(s[2])] + [retsym(r) for r in s[4]] for s in chained]
+    C = len(stacks)
+    incl = collections.Counter()
+    for st in stacks:
+        for fn in set(st):
+            incl[fn] += 1
+    print("\n== main thread, inclusive (%d samples with a call chain, %.0f%% of main)"
+          % (C, 100 * C / M))
+    for fn, c in incl.most_common(a.top):
+        print("  %5.1f%%  %s" % (100 * c / C, label(fn)))
+    for focus in a.focus:
+        callers, callees, n = collections.Counter(), collections.Counter(), 0
+        for st in stacks:
+            if focus not in st:
+                continue
+            n += 1
+            i = st.index(focus)          # innermost occurrence
+            callees[st[i - 1] if i > 0 else "(self)"] += 1
+            j = len(st) - 1 - st[::-1].index(focus)   # outermost occurrence
+            callers[st[j + 1] if j + 1 < len(st) else "(top)"] += 1
+        print("\n== %s: %.1f%% inclusive" % (label(focus), 100 * n / C))
+        print("  callers (of the outermost call):")
+        for fn, c in callers.most_common(10):
+            print("    %5.1f%%  %s" % (100 * c / C, label(fn)))
+        print("  callees (from the innermost call), inclusive:")
+        for fn, c in callees.most_common(25):
+            print("    %5.1f%%  %s" % (100 * c / C, label(fn)))
 
 
 if __name__ == "__main__":

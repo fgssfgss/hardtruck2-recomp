@@ -1,0 +1,6 @@
+# VA -> hand-written front for a lifted function (scripts/run_lift.py).
+# sub_X calls ht2_hook_X (src/hooks/), which may fall through to the lifted
+# body, kept as sub_X_lifted. "0xADDR  # what and where".
+0x005F2F20  # scene-tree group node, collision query: bounding-sphere cull (src/hooks/collide.c)
+0x005F2470  # the second group node class (proxy at +0x68): same cull (src/hooks/collide.c)
+0x005FC340  # the scene's query entry: marks where a query starts, for HT2_QCULL=3

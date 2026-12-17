@@ -195,7 +195,9 @@ static void s_EnumAttachedSurfaces(void) {        /* (ctx, callback) */
     tramp_t t = { A32(2), A32(1) };
     RET(t.cb ? surface7_EnumAttachedSurfaces(self, &t, (void *)tr_surface) : DD_OK, 3);
 }
+void ht2_count_frame(void);     /* src/host/counters.c */
 static void s_Flip(void) {
+    ht2_count_frame();
     COM_SELF(surface7_t, CK_SURFACE7, 2);
     RET(surface7_Flip(self, COM_IN(1, CK_SURFACE7), A32(2)), 3);
 }

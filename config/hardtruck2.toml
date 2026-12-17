@@ -46,6 +46,7 @@ x87_cache = true                # x87 stack values in C locals per straight-line
 names         = "work/names.json"   # VA -> name comments (RTTI, Ghidra, ...)
 overrides     = "config/overrides.txt"  # VA -> hand-written replacement
 exclude       = "config/exclude.txt"    # VA -> "not code", lifted as an abort
+hooks         = "config/hooks.txt"      # VA -> hand-written front (ht2_hook_X), lifted body kept
 
 [host]
 # Linux, gcc -m32, flat guest memory (guest VA == host VA).

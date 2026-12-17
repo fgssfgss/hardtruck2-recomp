@@ -182,7 +182,16 @@ def cmd_lift(only=None):
     if os.path.exists(rp(L["names"])):
         names = {int(k, 16): v for k, v in json.load(open(rp(L["names"]))).items()}
     overrides = read_va_list(rp(L["overrides"]))
+    # HT2_COUNT=VA,VA,...: a measuring lift. Each listed function's lifted body
+    # becomes sub_X_body, and sub_X counts the call (and a non-zero eax on
+    # return) before and after it: src/host/counters.c prints the totals.
+    counted = [int(v, 16) for v in os.environ.get("HT2_COUNT", "").split(",") if v.strip()]
     excluded = read_va_list(rp(L["exclude"]))
+    # Hooks: sub_X calls the hand-written ht2_hook_X (src/hooks/), and the
+    # lifted body stays, as sub_X_lifted, for the hook to fall through to.
+    # Direct calls and the dispatch table both reach sub_X, so a hook costs
+    # one call, not a lookup.
+    hooks = read_va_list(rp(L["hooks"])) if L.get("hooks") else {}
     md = Cs(CS_ARCH_X86, CS_MODE_32)
     md.detail = True
     lifter = Lifter(iat_map=iat, func_names={}, lifted=lifted,
@@ -236,6 +245,24 @@ def cmd_lift(only=None):
                 code = local_regs(lifter.lift_function(rebuild(md, img, base, fd)))
                 if L.get("x87_cache") and x87_lo <= a <= x87_hi:
                     code = x87cache.rewrite(code)
+                if a in hooks:
+                    head = f"void sub_{a:08X}(void)"
+                    assert head in code, f"0x{a:08X}: no '{head}' to hook"
+                    code = (f"/* HOOK: {hooks[a]} */\n"
+                            f"void ht2_hook_{a:08X}(void);\n"
+                            f"{head} {{ ht2_hook_{a:08X}(); }}\n"
+                            + code.replace(head, f"void sub_{a:08X}_lifted(void)", 1))
+                    stats["hooked"] += 1
+                if a in counted:
+                    head = f"void sub_{a:08X}(void)"
+                    assert head in code, f"0x{a:08X}: no '{head}' to wrap"
+                    code = (f"void ht2_count_enter(unsigned, uint32_t);\n"
+                            f"void ht2_count_leave(unsigned, uint32_t);\n"
+                            f"static void sub_{a:08X}_body(void);\n"
+                            f"{head} {{ ht2_count_enter({counted.index(a)}u, 0x{a:08X}u);"
+                            f" sub_{a:08X}_body(); ht2_count_leave({counted.index(a)}u, g_eax); }}\n"
+                            + code.replace(head, f"static void sub_{a:08X}_body(void)", 1))
+                    stats["counted"] += 1
         except Exception as ex:  # noqa: BLE001 -- one bad function must not stop the lift
             failed.append((f"0x{a:08X}", repr(ex)))
             code = (f"/* LIFT FAILED: {ex!r} */\n"
@@ -287,7 +314,7 @@ def cmd_lift(only=None):
            "unimplemented_total": sum(unimpl.values()),
            "unimplemented": dict(unimpl.most_common()),
            "unimplemented_sites": dict(unimpl_sites),
-           "overridden": stats["overridden"], "excluded": stats["excluded"],
+           "overridden": stats["overridden"], "hooked": stats["hooked"], "excluded": stats["excluded"],
            "icall_sites": stats["icall_sites"], "itail_sites": stats["itail_sites"],
            "seconds": round(time.time() - t0)}
     json.dump(out, open(os.path.join(outdir, "lift_stats.json"), "w"), indent=1)

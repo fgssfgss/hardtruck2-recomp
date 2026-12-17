@@ -17,6 +17,10 @@
  * thread was in when it last entered one: that names the game code behind a
  * shim or a memcpy.
  *
+ * Built with -DHT2_FRAME_POINTERS=ON, each main-thread sample also keeps
+ * its chain of return addresses (after a "|"), from the frame records: the
+ * report then has inclusive time per function, callees and all.
+ *
  * FILE is text, written by a helper thread when the time is up, so it does
  * not depend on how the game exits. scripts/profile_report.py turns it into
  * tables against the unstripped binary of the same build.
@@ -44,7 +48,25 @@ extern uint32_t g_cur_func;
 #define MAX_SAMPLES (1u << 20)
 #define MAX_THREADS 64
 
-typedef struct { uintptr_t pc, lr; uint32_t cur; int32_t tid; } sample_t;
+/* Return addresses kept per sample when frame pointers are walked. */
+#define MAX_CHAIN 48
+
+typedef struct {
+    uintptr_t pc, lr;
+    uint32_t cur; int32_t tid;
+    uint32_t chain, nchain;   /* index into g_chainbuf, and length */
+} sample_t;
+
+/* The main thread's stack, from /proc/self/maps: frame records are only
+ * followed while they stay inside it, so a bogus frame pointer (a library
+ * built without them) ends the chain instead of faulting. Other threads get
+ * no chain. */
+static uintptr_t g_stack_lo, g_stack_hi;
+static pid_t g_main_tid;
+static int g_chains;
+static uintptr_t (*g_chainbuf)[MAX_CHAIN];
+static uint32_t g_chaincap;
+static volatile uint32_t g_nchains;
 
 static sample_t *g_samples;
 static volatile uint32_t g_nsamples;
@@ -72,7 +94,51 @@ static void on_sigprof(int sig, siginfo_t *si, void *ctx) {
 #endif
     s->cur = g_cur_func;
     s->tid = (int32_t)syscall(SYS_gettid);
+    s->nchain = 0;
+
+    /* The frame-record chain: on both x86-64 and aarch64 a frame pointer
+     * points at {saved frame pointer, return address}. Only meaningful with
+     * -DHT2_FRAME_POINTERS=ON. */
+    uint32_t ci;
+    if (g_chains && s->tid == g_main_tid
+        && (ci = __atomic_fetch_add(&g_nchains, 1, __ATOMIC_RELAXED)) < g_chaincap) {
+        uintptr_t *chain = g_chainbuf[ci];
+        s->chain = ci;
+        uintptr_t fp;
+#if defined(__aarch64__)
+        fp = (uintptr_t)uc->uc_mcontext.regs[29];
+#elif defined(__x86_64__)
+        fp = (uintptr_t)uc->uc_mcontext.gregs[REG_RBP];
+#else
+        fp = 0;
+#endif
+        while (s->nchain < MAX_CHAIN && fp >= g_stack_lo && fp + 16 <= g_stack_hi
+               && (fp & 7) == 0) {
+            uintptr_t next = ((uintptr_t *)fp)[0];
+            uintptr_t ret = ((uintptr_t *)fp)[1];
+            if (!ret) break;
+            chain[s->nchain++] = ret;
+            if (next <= fp) break;
+            fp = next;
+        }
+    }
 }
+
+#ifdef HT2_FRAME_POINTERS
+static void find_main_stack(void) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        if (strstr(line, "[stack]")) {
+            unsigned long lo, hi;
+            if (sscanf(line, "%lx-%lx", &lo, &hi) == 2) { g_stack_lo = lo; g_stack_hi = hi; }
+            break;
+        }
+    }
+    fclose(f);
+}
+#endif
 
 /* The kernel's per-thread CPU clock id for any thread of this process
  * (MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)): pthread_getcpuclockid would
@@ -161,6 +227,10 @@ static void *profiler_thread(void *arg) {
         fprintf(f, "s %d %08X", (int)s->tid, s->cur);
         put_addr(f, s->pc);
         put_addr(f, s->lr);
+        if (s->nchain) {
+            fputs(" |", f);
+            for (uint32_t c = 0; c < s->nchain; c++) put_addr(f, g_chainbuf[s->chain][c]);
+        }
         fputc('\n', f);
     }
     fclose(f);
@@ -178,6 +248,20 @@ void ht2_profiler_start(void) {
 
     g_samples = calloc(MAX_SAMPLES, sizeof *g_samples);
     if (!g_samples) return;
+#ifdef HT2_FRAME_POINTERS
+    /* Called on the main thread, which is the one whose chains we keep: room
+     * for all of its samples at the configured rate, with some slack. */
+    {
+        double secs = getenv("HT2_PROFILE_SECONDS") ? atof(getenv("HT2_PROFILE_SECONDS")) : 30.0;
+        long hz = getenv("HT2_PROFILE_HZ") ? atol(getenv("HT2_PROFILE_HZ")) : 1000;
+        if (hz <= 0) hz = 1000;
+        g_chaincap = (uint32_t)(secs * hz * 1.25) + 1024;
+        g_chainbuf = calloc(g_chaincap, sizeof *g_chainbuf);
+        g_main_tid = (pid_t)syscall(SYS_gettid);
+        find_main_stack();
+        g_chains = g_chainbuf && g_stack_hi;
+    }
+#endif
     struct sigaction sa = {0};
     sa.sa_sigaction = on_sigprof;
     sa.sa_flags = SA_SIGINFO | SA_RESTART;

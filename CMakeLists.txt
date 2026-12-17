@@ -31,6 +31,18 @@ set(HT2_MEM_BASE "${_ht2_base_default}" CACHE STRING "host address of guest VA 0
 # Everything here was written for x86, where char is signed; on ARM it is not.
 add_compile_options(-fsigned-char)
 set(HT2_GEN_OPT "-O1" CACHE STRING "optimisation for the 3.7M lines of lifted C")
+# For the profiler's call chains (HT2_PROFILE): every function keeps a frame
+# record, and no lifted function disappears into its caller or a tail call,
+# so a sample's chain of return addresses names each guest function on it.
+# A few percent slower; off for builds that ship.
+option(HT2_FRAME_POINTERS "frame pointers everywhere, for profiler call chains" OFF)
+if(HT2_FRAME_POINTERS)
+  add_compile_options(-fno-omit-frame-pointer -fno-optimize-sibling-calls
+                      -fno-inline-functions-called-once -fno-inline-small-functions)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i.86)$")
+    add_compile_options(-mno-omit-leaf-frame-pointer)
+  endif()
+endif()
 
 set(RT32 "${PCRECOMP}/runtime/recomp32")
 set(HLE  "${PCRECOMP}/runtime/win32hle")
@@ -95,6 +107,15 @@ endif()
 target_compile_options(ht2_gen PRIVATE -w ${HT2_GEN_OPT} -fno-strict-aliasing -fwrapv)
 set_target_properties(ht2_gen PROPERTIES UNITY_BUILD OFF)
 
+# Hand-written fronts for lifted functions (config/hooks.txt): they work on
+# the guest registers and memory as the lifted code does.
+# An object library: the lifted code calls the hooks and they call it back,
+# which two archives would need in a careful order.
+add_library(ht2_hooks OBJECT src/hooks/collide.c)
+target_include_directories(ht2_hooks PRIVATE "${RT32}")
+target_compile_definitions(ht2_hooks PRIVATE ${MEM_DEFS})
+target_compile_options(ht2_hooks PRIVATE -O2 -Wall -Wextra -fno-strict-aliasing)
+
 # ---- pcrecomp win32hle -----------------------------------------------------
 file(GLOB HLE_SOURCES "${HLE}/*.c")
 list(FILTER HLE_SOURCES EXCLUDE REGEX "_selftest\\.c$")
@@ -123,6 +144,7 @@ target_compile_options(ht2_gfx PRIVATE -O2 -Wno-cast-function-type -fno-strict-a
 add_executable(ht2
   src/host/main.c
   src/host/profiler.c
+  src/host/counters.c
   src/shims/misc.c
   src/shims/com_bridge.c
   src/shims/ddraw7.c
@@ -134,11 +156,15 @@ add_executable(ht2
 )
 target_include_directories(ht2 PRIVATE src/shims ${MPG123_INCLUDE_DIRS})
 target_compile_options(ht2 PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing)
+if(HT2_FRAME_POINTERS)
+  set_property(SOURCE src/host/profiler.c APPEND PROPERTY COMPILE_DEFINITIONS HT2_FRAME_POINTERS)
+endif()
 # the included LongRoad2 sources build as they do in LongRoad2
 set_source_files_properties(src/shims/ddraw7.c src/shims/d3d7.c PROPERTIES
                             COMPILE_OPTIONS "-Wno-cast-function-type;-Wno-unused-function;-Wno-comment;-O2")
 target_link_directories(ht2 PRIVATE ${SDL2_LIBRARY_DIRS} ${SDL2TTF_LIBRARY_DIRS} ${GLES_LIBRARY_DIRS}
                         ${MPG123_LIBRARY_DIRS})
+target_sources(ht2 PRIVATE $<TARGET_OBJECTS:ht2_hooks>)
 target_link_libraries(ht2 PRIVATE ht2_gfx win32hle ht2_gen win32hle
                       ${SDL2_LIBRARIES} ${SDL2TTF_LIBRARIES} ${GLES_LIBRARIES} ${MPG123_LIBRARIES}
                       Threads::Threads m dl rt)
