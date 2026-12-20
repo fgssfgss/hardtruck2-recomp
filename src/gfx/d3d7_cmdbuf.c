@@ -1258,19 +1258,20 @@ void cmdbuf_flush(d3d_device7_t *dev)
        DrawPrimitive of the next scene, potentially) must land in the
        OTHER slot, never this one, which now belongs exclusively to the
        just-posted async job until it finishes. */
-    dev->cmdbuf_recording_slot ^= 1;
+    dev->cmdbuf_recording_slot = (dev->cmdbuf_recording_slot + 1) % CMDBUF_SLOTS;
 
     /* Async -- does NOT wait for replay to finish, which is the entire
        point of Phase 2 (the game can go on recording the next scene
-       while this one replays). Real backpressure still applies: this
-       call blocks if the GL thread is still busy with an EARLIER posted
-       job, and by the time it returns, that earlier job (whichever one
-       most recently used the slot dev->cmdbuf_recording_slot now points
-       at) is guaranteed finished -- see gl_thread_post's own comment for
-       the exact argument. That's what makes it safe for recording to
-       start immediately into the slot just flipped to, with no separate
-       "wait for my slot" call needed here. */
-    gl_thread_post(cmdbuf_flush_job_run, job);
+       while this one replays). hardtruck2-recomp: the GL thread's queue
+       is a FIFO now, so returning from the post no longer means the
+       slot just flipped to is free: wait for the replay that last used
+       it (CMDBUF_SLOTS flushes back) before the game records into it.
+       What keeps the game about a frame ahead is the present's wait for
+       the previous present (render.c), not this. */
+    cur_slot->replay_seq = gl_thread_post(cmdbuf_flush_job_run, job);
+    cmdbuf_slot_t *next = cmdbuf_active_slot(dev);
+    gl_thread_wait_seq(next->replay_seq);
+    next->replay_seq = 0;
 }
 
 

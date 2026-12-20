@@ -239,6 +239,14 @@ static void perf_report_and_reset_if_due(const d3d7_perf_frame_report_t *d3d)
        (only its downstream GPU-completion cost, via gpu_finish_ms's
        trailing glFinish(), was ever captured). Thread-scoped, folded into
        total_ms same as the other d3d7.c buckets above. */
+    /* gl_wait: wall time this frame's callers sat blocked on the GL thread
+       (gl_thread_perf_take). It overlaps the buckets above: it says how much
+       of real_wall the game thread was waiting rather than running. */
+    gl_thread_perf_t glw;
+    gl_thread_perf_take(&glw);
+    char glcalls[160] = "";
+    for (int i = 0, o = 0; i < GL_CALL_FNS_OUT && glw.call_fn[i] != NULL && o < (int)sizeof glcalls - 32; i++)
+        o += snprintf(glcalls + o, sizeof glcalls - (size_t)o, " %p:%ld", glw.call_fn[i], glw.call_fn_n[i]);
     double total_ms = g_perf.sync_ms + g_perf.present_ms + g_perf.present_gpu_ms + g_perf.blt_ms + g_perf.bltfast_ms +
                        d3d->gpu_finish_ms + msgpump_wait_ms + d3d->state_call_ms + d3d->draw_dispatch_ms +
                        d3d->cmdbuf_flush_ms;
@@ -252,7 +260,9 @@ static void perf_report_and_reset_if_due(const d3d7_perf_frame_report_t *d3d)
                     "d3d_calls=%.2fms(x%ld) "
                     "draw_dispatch=%.2fms(x%ld) "
                     "cmdbuf_flush=%.2fms(x%ld) "
-                    "total=%.2fms real_wall=%.2fms unaccounted=%.2fms thread_cpu=%.2fms\n",
+                    "total=%.2fms real_wall=%.2fms unaccounted=%.2fms thread_cpu=%.2fms "
+                    "gl_wait=call %.2fms(x%ld) seq %.2fms(x%ld) present %.2fms(x%ld) full %.2fms(x%ld) "
+                    "gl_thread=busy %.2fms swap %.2fms pace %.2fms calls=[%s]\n",
             g_perf.sync_ms, g_perf.sync_calls, g_perf.present_ms, g_perf.present_calls,
             g_perf.present_gpu_ms, g_perf.present_gpu_calls,
             g_perf.blt_ms, g_perf.blt_calls, g_perf.blt_pixels,
@@ -264,7 +274,10 @@ static void perf_report_and_reset_if_due(const d3d7_perf_frame_report_t *d3d)
             d3d->state_call_ms, d3d->state_call_count,
             d3d->draw_dispatch_ms, d3d->draw_dispatch_count,
             d3d->cmdbuf_flush_ms, d3d->cmdbuf_flush_count,
-            total_ms, real_wall_ms, real_wall_ms - total_ms, thread_cpu_ms);
+            total_ms, real_wall_ms, real_wall_ms - total_ms, thread_cpu_ms,
+            glw.wait_ms[GL_WAIT_CALL], glw.wait_n[GL_WAIT_CALL], glw.wait_ms[GL_WAIT_SEQ], glw.wait_n[GL_WAIT_SEQ],
+            glw.wait_ms[GL_WAIT_PRESENT], glw.wait_n[GL_WAIT_PRESENT], glw.wait_ms[GL_WAIT_FULL], glw.wait_n[GL_WAIT_FULL],
+            glw.gl_ms[GL_PERF_BUSY], glw.gl_ms[GL_PERF_SWAP], glw.gl_ms[GL_PERF_PACE], glcalls[0] ? glcalls + 1 : "");
     memset(&g_perf, 0, sizeof(g_perf));
 
     /* Cooperative activity sampler (no-op / all-zero unless
@@ -979,7 +992,7 @@ static uint32_t WINAPI surface7_QueryInterface(void *self, guid_t *riid, void **
     }
     if (riid == NULL || guid_equal(riid, &IID_IDirectDrawSurface7)) {
         s->lpVtbl = &g_surface7_vtbl;
-        s->refcount++;
+        __atomic_add_fetch(&s->refcount, 1, __ATOMIC_ACQ_REL);
         *out = self;
         return DD_OK;
     }
@@ -992,14 +1005,14 @@ static uint32_t WINAPI surface7_QueryInterface(void *self, guid_t *riid, void **
        object further down. */
     if (guid_equal(riid, &IID_IDirectDrawSurface4)) {
         s->lpVtbl = &g_surface7_vtbl;
-        s->refcount++;
+        __atomic_add_fetch(&s->refcount, 1, __ATOMIC_ACQ_REL);
         *out = self;
         return DD_OK;
     }
     if (guid_equal(riid, &IID_IDirectDrawSurface) || guid_equal(riid, &IID_IDirectDrawSurface2) ||
         guid_equal(riid, &IID_IDirectDrawSurface3)) {
         s->lpVtbl = &g_surface_legacy_vtbl;
-        s->refcount++;
+        __atomic_add_fetch(&s->refcount, 1, __ATOMIC_ACQ_REL);
         *out = self;
         return DD_OK;
     }
@@ -1026,11 +1039,18 @@ static uint32_t WINAPI surface7_QueryInterface(void *self, guid_t *riid, void **
     }
     return DDERR_NOINTERFACE;
 }
-static uint32_t WINAPI surface7_AddRef(void *self) { return ++((surface7_t *)self)->refcount; }
+/* hardtruck2-recomp: atomic. Recorded D3D7 commands hold a reference to
+   their render target and textures, and the replay drops it on the GL
+   thread while the game thread AddRefs and Releases the same surfaces
+   (SetTexture does, every draw). */
+static uint32_t WINAPI surface7_AddRef(void *self)
+{
+    return __atomic_add_fetch(&((surface7_t *)self)->refcount, 1, __ATOMIC_ACQ_REL);
+}
 static uint32_t WINAPI surface7_Release(void *self)
 {
     surface7_t *s = (surface7_t *)self;
-    uint32_t rc = --s->refcount;
+    uint32_t rc = __atomic_sub_fetch(&s->refcount, 1, __ATOMIC_ACQ_REL);
     if (rc == 0) {
         if (s->palette != NULL) palette7_Release(s->palette);
         for (int i = 0; i < DDRAW_MAX_ATTACHED; i++) {
@@ -1751,6 +1771,17 @@ static int pixfmt_is_native_rgb565(const ddpixelformat_t *fmt)
            fmt->dwRBitMask == 0xF800u && fmt->dwGBitMask == 0x07E0u && fmt->dwBBitMask == 0x001Fu;
 }
 
+/* hardtruck2-recomp: A4R4G4B4, the game's alpha textures. Uploaded as GL
+   RGBA4444 (render.c, GL_TARGET_NATIVE_4444) instead of unpacked to RGBA8
+   pixel by pixel: the same 4-bit channels, sampled as v/15, which is what
+   unpack_rgba's bit replication gives too. */
+static int pixfmt_is_argb4444(const ddpixelformat_t *fmt)
+{
+    return (fmt->dwFlags & DDPF_RGB) != 0 && (fmt->dwFlags & DDPF_ALPHAPIXELS) != 0 &&
+           fmt->dwRGBBitCount == 16 && fmt->dwRGBAlphaBitMask == 0xF000u &&
+           fmt->dwRBitMask == 0x0F00u && fmt->dwGBitMask == 0x00F0u && fmt->dwBBitMask == 0x000Fu;
+}
+
 /* Test-only introspection into g_perf's own blt_calls/bltfast_calls split
    ([[project_ddraw_bltfast_gpu_path_investigation]]) -- lets a test prove
    Blt and BltFast really do land in separate counters now, not just that
@@ -1997,16 +2028,12 @@ static void surface7_present(surface7_t *s)
 {
     if (s == NULL || s->width == 0 || s->height == 0 || !render_is_initialized()) return;
 
-    /* Phase 2 (async cmdbuf_flush, see [[project_gl_issuer_thread]]): the
-       use_gpu_direct/no_valid_source decision just below reads s->sync_
-       state and s->gl.tex/w/h DIRECTLY, on whichever thread calls Flip()
-       -- unlike surface7_sync_from_gpu's own check (also drained, see its
-       comment), there's no other function in between to catch this. A
-       real D3D7 render into this surface may still be replaying
-       asynchronously on the GL thread when Flip() is called right after
-       EndScene, so this decision itself needs the same drain, not just
-       whichever branch it ends up choosing. */
-    gl_thread_wait_idle();
+    /* hardtruck2-recomp: no drain here any more. The use_gpu_direct
+       decision below reads s->sync_state, which the game thread sets when
+       it records a draw (d3d7_prepare_targets), not the replay; and the
+       gl fields' existence and size, which only a synchronous call
+       changes. Waiting for the replay here is what made the game thread
+       idle while the GL thread drew every frame. */
 
     activity_sampler_enter(ACTIVITY_PRESENT);
     double perf_t0 = perf_trace_enabled() ? perf_now_ms() : 0.0;
@@ -2031,6 +2058,13 @@ static void surface7_present(surface7_t *s)
        not a flag-selected alternative. */
     int use_gpu_direct = s->sync_state != SURFACE_CPU_AHEAD && s->gl.tex != 0 &&
                          s->gl.w == (int)s->width && s->gl.h == (int)s->height;
+    /* hardtruck2-recomp: GPU content whose target looks missing or the wrong
+       size may only be waiting for a queued Flip swap or creation (the
+       first frames): drain and look again. Steady state never gets here. */
+    if (!use_gpu_direct && s->sync_state != SURFACE_CPU_AHEAD) {
+        gl_thread_wait_idle();
+        use_gpu_direct = s->gl.tex != 0 && s->gl.w == (int)s->width && s->gl.h == (int)s->height;
+    }
 
     /* Real, live-confirmed root cause of a black-screen/game-frame flicker
        (menu<->gameplay resolution switch, see surface7_sync_from_gpu's own
@@ -2583,6 +2617,18 @@ static uint32_t WINAPI surface7_BltFast(void *self, uint32_t x, uint32_t y, surf
     return DD_OK;
 }
 
+typedef struct { surface7_t *a, *b; } ddraw_gl_swap_args_t;
+static void ddraw_gl_swap_targets_run(void *arg)
+{
+    ddraw_gl_swap_args_t *s = (ddraw_gl_swap_args_t *)arg;
+    gl_target_t tmp = s->a->gl; s->a->gl = s->b->gl; s->b->gl = tmp;
+}
+static void ddraw_gl_swap_targets(surface7_t *a, surface7_t *b)
+{
+    ddraw_gl_swap_args_t args = { a, b };
+    gl_thread_post_copy(ddraw_gl_swap_targets_run, &args, sizeof args);
+}
+
 static uint32_t WINAPI surface7_Flip(void *self, surface7_t *target, uint32_t flags)
 {
     (void)flags;
@@ -2629,7 +2675,6 @@ static uint32_t WINAPI surface7_Flip(void *self, surface7_t *target, uint32_t fl
        across for real one frame late. Confirmed live via present_flip_
        check's own "D3D7-rendered asymmetric content through a real
        Flip()" milestone. */
-    gl_thread_wait_idle();
     if (back != NULL) {
         /* Real page-flipping swaps which physical buffer is "front" --
            the game keeps the same surface object pointers forever, so we
@@ -2664,7 +2709,15 @@ static uint32_t WINAPI surface7_Flip(void *self, surface7_t *target, uint32_t fl
            dimensions can no longer be split apart by a Flip, so that
            check becomes defense in depth rather than the only thing
            preventing a heap overflow. */
-        gl_target_t tmp_gl = front->gl; front->gl = back->gl; back->gl = tmp_gl;
+        /* hardtruck2-recomp: the GL halves are swapped by a job on the GL
+           thread, in order: the queued replay of this frame draws into
+           back's FBO, and only after it the swap moves that FBO to front
+           for the present queued next. Swapping here, now, needed the
+           drain above (the replay looks a surface's target up when it
+           runs). Until the job runs, the game thread sees the two halves
+           unswapped, which only matters for their names: both exist, at
+           the same size, and nothing here uses a name. */
+        ddraw_gl_swap_targets(front, back);
         surface_sync_t tmp_sync = front->sync_state; front->sync_state = back->sync_state; back->sync_state = tmp_sync;
     }
 
@@ -2700,6 +2753,7 @@ static uint32_t WINAPI surface7_Flip(void *self, surface7_t *target, uint32_t fl
        same cadence as d3d7_perf_report_for_frame just above. */
     d3d7_reset_frame_depth_clear();
 
+    render_pace_next_present();   /* a game frame: LONGROAD2_FPS_LIMIT applies (render.c) */
     surface7_present(front);
     /* Report+reset the perf accumulator here rather than on every Blt,
        so LONGROAD2_PERF_TRACE prints one line per displayed frame
@@ -3119,20 +3173,37 @@ static void surface7_upload_to_gl(surface7_t *s)
     s->sync_state = SURFACE_SYNCED;
 }
 
-static unsigned ddraw_gl_bind_render_target(void *surface_, int *out_w, int *out_h)
+/* hardtruck2-recomp: the game thread's half of binding a render target,
+   done when a draw or clear is recorded (d3d7.c, d3d7_prepare_draw):
+   create the FBO, and push CPU-drawn content into it before D3D7 draws on
+   top. The replay on the GL thread then only binds. Doing the upload at
+   replay time read the surface's buffer and wrote its sync_state from the
+   GL thread while the game thread went on changing both. */
+static void ddraw_gl_prepare_render_target(void *surface_)
 {
     surface7_t *s = (surface7_t *)surface_;
-    if (s == NULL || s->width == 0 || s->height == 0 || !render_is_initialized()) return 0;
-
+    if (s == NULL || s->width == 0 || s->height == 0 || !render_is_initialized()) return;
     gl_target_ensure(&s->gl, (int)s->width, (int)s->height, 1);
-    if (s->gl.fbo == 0) return 0;
-
+    if (s->gl.fbo == 0) return;
     /* Preserve any pixels already drawn onto this surface via plain
        DirectDraw Blt (or an earlier D3D7 draw) before D3D7 starts
        rendering into it -- a game that Blts a static background and
        then only partially overdraws it with D3D7 (or that never Clears
        first) should still see that content, not a blank GPU texture. */
     if (s->sync_state == SURFACE_CPU_AHEAD) surface7_upload_to_gl(s);
+}
+
+static unsigned ddraw_gl_bind_render_target(void *surface_, int *out_w, int *out_h)
+{
+    surface7_t *s = (surface7_t *)surface_;
+    if (s == NULL || s->width == 0 || s->height == 0 || !render_is_initialized()) return 0;
+
+    if (gl_thread_is_self() && s->gl.fbo != 0) {
+        /* The replay: prepared when recorded (above). */
+    } else {
+        ddraw_gl_prepare_render_target(s);
+        if (s->gl.fbo == 0) return 0;
+    }
 
     gl_target_bind(&s->gl);
     *out_w = (int)s->width;
@@ -3140,10 +3211,14 @@ static unsigned ddraw_gl_bind_render_target(void *surface_, int *out_w, int *out
     return 1;
 }
 
+/* hardtruck2-recomp: the game thread marks a render target when it records
+   the draw or clear (d3d7_prepare_draw), so Flip and Lock can decide
+   without waiting for the replay. The replay's own calls, on the GL
+   thread, change nothing. */
 static void ddraw_gl_mark_gpu_dirty(void *surface_)
 {
     surface7_t *s = (surface7_t *)surface_;
-    if (s != NULL) s->sync_state = SURFACE_GPU_AHEAD;
+    if (s != NULL && !gl_thread_is_self()) s->sync_state = SURFACE_GPU_AHEAD;
 }
 
 /* d3d7.c's g_surface_interop functions receive whatever a game passed to
@@ -3170,6 +3245,17 @@ static unsigned ddraw_gl_get_texture(void *surface_, int *out_w, int *out_h)
 {
     surface7_t *s = (surface7_t *)unwrap_texture2(surface_);
     if (s == NULL || s->width == 0 || s->height == 0 || !render_is_initialized()) return 0;
+
+    /* hardtruck2-recomp: the replay (GL thread) takes the texture as the
+       game thread left it when it recorded the draw (d3d7_prepare_draw
+       calls this there, which uploads). Uploading here instead read the
+       surface's buffer while the game went on writing it. A texture that
+       was never prepared still goes the whole way below. */
+    if (gl_thread_is_self() && s->gl.tex != 0) {
+        *out_w = (int)s->width;
+        *out_h = (int)s->height;
+        return s->gl.tex;
+    }
 
     /* This same surface could have been a D3D7 render target very
        recently (or could be right now, for an unusual render-to-self
@@ -3204,8 +3290,10 @@ static unsigned ddraw_gl_get_texture(void *surface_, int *out_w, int *out_h)
        itself refuses (returns 0) for any target that's ever been a
        render target (s->gl.fbo != 0), so this can never conflict with
        the RTT-sampler case handled by the general path below. */
-    if (s->gl.fbo == 0 && pixfmt_is_native_rgb565(&s->pixfmt) &&
-        gl_target_ensure_native565(&s->gl, (int)s->width, (int)s->height)) {
+    int native_kind = pixfmt_is_native_rgb565(&s->pixfmt) ? GL_TARGET_NATIVE_565
+                    : pixfmt_is_argb4444(&s->pixfmt) ? GL_TARGET_NATIVE_4444 : 0;
+    if (s->gl.fbo == 0 && native_kind != 0 &&
+        gl_target_ensure_native16(&s->gl, (int)s->width, (int)s->height, native_kind)) {
         /* TEMP DIAGNOSTIC (opt-in via LONGROAD2_DDRAW_TRACE): investigating
            a real, live "textures render as a solid white/blank rectangle
            instead of their real image" report -- this is the OTHER real
@@ -3267,7 +3355,15 @@ static int ddraw_gl_get_color_key(void *surface_, uint8_t out_low[4], uint8_t ou
     return 1;
 }
 
+static void ddraw_gl_prepare_texture(void *surface_)
+{
+    int w, h;
+    (void)ddraw_gl_get_texture(surface_, &w, &h);
+}
+
 static const d3d7_surface_interop_t g_d3d7_interop = {
+    .prepare_render_target = ddraw_gl_prepare_render_target,
+    .prepare_texture = ddraw_gl_prepare_texture,
     .bind_render_target = ddraw_gl_bind_render_target,
     .mark_gpu_dirty = ddraw_gl_mark_gpu_dirty,
     .get_texture = ddraw_gl_get_texture,

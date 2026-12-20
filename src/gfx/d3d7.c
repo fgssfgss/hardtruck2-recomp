@@ -940,6 +940,26 @@ static int ensure_rendering_target(d3d_device7_t *dev, int *out_w, int *out_h)
     return a.result;
 }
 
+/* hardtruck2-recomp: the game thread's part of a draw or clear, done when
+   it is recorded (or just before it runs, outside a scene): give the
+   render target and the textures it samples their GL objects and current
+   pixels (ddraw's prepare_* hooks), and mark the target as drawn on.
+   The replay on the GL thread then never reads or writes surface state, so
+   nothing has to wait for it before Flip, Blt or the next scene. Stages
+   past the first disabled one are not sampled (D3D7), so not prepared. */
+static void d3d7_prepare_targets(d3d_device7_t *dev, int textures, int marks_target)
+{
+    if (g_surface_interop == NULL || g_surface_interop->prepare_render_target == NULL || gl_thread_is_self()) return;
+    if (dev->render_target != NULL) g_surface_interop->prepare_render_target(dev->render_target);
+    if (textures) {
+        for (int i = 0; i < MAX_TEX_STAGES; i++) {
+            if (dev->state.tss_state[i][D3DTSS_COLOROP] == D3DTOP_DISABLE) break;
+            if (dev->textures[i] != NULL) g_surface_interop->prepare_texture(dev->textures[i]);
+        }
+    }
+    if (marks_target && dev->render_target != NULL) g_surface_interop->mark_gpu_dirty(dev->render_target);
+}
+
 /* Phase 2 rendering architecture (command buffer) now lives in
    d3d7_cmdbuf.c -- see [[project_phase2_command_buffer]]. Declared in
    d3d7_internal.h: cmdbuf_flush, cmdbuf_discard, cmdbuf_record_clear,
@@ -972,7 +992,7 @@ uint32_t WINAPI d3d_device7_Release(void *self)
            synchronous no-op dispatch here is a real, sufficient drain
            barrier, not a formality. */
         gl_thread_call(release_drain_trampoline, NULL);
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < CMDBUF_SLOTS; i++) {
             free(dev->cmdbuf_slots[i].cmd_buf);
             free(dev->cmdbuf_slots[i].order);
             free(dev->cmdbuf_slots[i].state_snapshots); /* cmdbuf_discard/cmdbuf_flush_impl already freed its CONTENTS -- this frees the array-of-pointers itself */
@@ -1122,8 +1142,12 @@ uint32_t WINAPI d3d_device7_BeginScene(void *self)
     dev->in_scene = 1;
     /* Real drivers validate/bind the target at scene start too, not just
        on the first draw call -- harmless no-op if there's no render
-       target or GL interop yet. */
-    ensure_rendering_target(dev, NULL, NULL);
+       target or GL interop yet. hardtruck2-recomp: only the game thread's
+       half (the FBO, and CPU-drawn content uploaded into it). The bind
+       itself was a synchronous call that waited for the whole previous
+       frame on the GL thread, and every replayed command binds its target
+       anyway. */
+    d3d7_prepare_targets(dev, 0, 0);
     /* Real, confirmed-live gap (SWEP1RCR.EXE, see
        [[project_swep1rcr_port_scoping]]'s "no 3D in gameplay" investigation):
        a live gameplay trace (667k lines, 1727 real BeginScene/EndScene pairs,
@@ -1195,6 +1219,19 @@ uint32_t WINAPI d3d_device7_EndScene(void *self)
    below, not here, so a real cross-thread hop is only ever paid when
    LONGROAD2_PERF_TRACE is actually on -- the common case (trace off)
    costs nothing extra. */
+/* LONGROAD2_PERF_TRACE_NO_FINISH=1: no glFinish, and no trip to the GL
+   thread for the report either (hardtruck2-recomp). Both made every traced
+   frame wait for the GL thread, which on a slow GPU (Mali-G31) is most of
+   what the trace was meant to show. The counters are then read from the
+   game thread while the GL thread adds to some of them (cmdbuf_flush_ms,
+   draw_calls): a frame's numbers may spill into the next one. */
+static int d3d7_perf_no_finish(void)
+{
+    static int no_finish = -1;
+    if (no_finish < 0) no_finish = env_flag_enabled("LONGROAD2_PERF_TRACE_NO_FINISH");
+    return no_finish;
+}
+
 static void d3d7_perf_report_for_frame_impl(d3d7_perf_frame_report_t *out)
 {
     memset(out, 0, sizeof(*out));
@@ -1208,11 +1245,16 @@ static void d3d7_perf_report_for_frame_impl(d3d7_perf_frame_report_t *out)
        ddraw.c's Flip(), before its own present work), not once per
        EndScene -- a scene backlog of several EndScenes since the last
        Flip all gets drained and accounted for by this ONE call. */
-    activity_sampler_enter(ACTIVITY_GPU_FINISH);
-    double t0 = d3d7_perf_now_ms();
-    glFinish();
-    out->gpu_finish_ms = d3d7_perf_now_ms() - t0;
-    activity_sampler_leave();
+    /* LONGROAD2_PERF_TRACE_NO_FINISH=1 skips the glFinish: on a slow GPU
+       (Mali-G31) it adds its whole wait to every traced frame, so the
+       trace's real_wall is then the frame without the trace's own cost. */
+    if (!d3d7_perf_no_finish()) {
+        activity_sampler_enter(ACTIVITY_GPU_FINISH);
+        double t0 = d3d7_perf_now_ms();
+        glFinish();
+        out->gpu_finish_ms = d3d7_perf_now_ms() - t0;
+        activity_sampler_leave();
+    }
     out->draw_calls = g_d3d7_perf.draw_calls;
     out->vertices = g_d3d7_perf.vertices;
     out->indices = g_d3d7_perf.indices;
@@ -1244,6 +1286,7 @@ void d3d7_perf_report_for_frame(d3d7_perf_frame_report_t *out)
        preserving the original behavior even though the real hop is now
        skipped in the common (trace-off) case. */
     if (!d3d7_perf_trace_enabled()) { memset(out, 0, sizeof(*out)); return; }
+    if (d3d7_perf_no_finish()) { d3d7_perf_report_for_frame_impl(out); return; }
     gl_thread_call(d3d7_perf_report_for_frame_trampoline, out);
 }
 
@@ -1390,11 +1433,18 @@ static uint32_t WINAPI d3d_device7_Clear(void *self, uint32_t count, uintptr_t r
        [[project_minimap_texture_blinking_investigation]]) and have no
        larger batch to join, so they execute immediately exactly like
        before. */
+    d3d7_prepare_targets(dev, 0, (flags & D3DCLEAR_TARGET) != 0);
     if (dev->in_scene) {
         cmdbuf_record_clear(dev, count, rp, flags, color, z, stencil);
         return DD_OK;
     }
-    return clear_execute_now(dev, count, rp, flags, color, z, stencil);
+    /* hardtruck2-recomp: queued as a one-command scene instead of run now:
+       clear_execute_now is a synchronous call, and Hard Truck 2 clears
+       outside a scene twice a frame, each time waiting for the GL thread
+       to finish all the frame's work queued before it. */
+    cmdbuf_record_clear(dev, count, rp, flags, color, z, stencil);
+    cmdbuf_flush(dev);
+    return DD_OK;
 }
 
 /* ===================== vertex/rasterizer stage =====================
@@ -2351,6 +2401,7 @@ static void d3d_draw_common_impl(d3d_device7_t *dev, uint32_t prim_type, uint32_
                              const uint16_t *indices, uint32_t index_count)
 {
     if (vertices == NULL || vertex_count == 0) return;
+    d3d7_prepare_targets(dev, 1, 1);
     /* Phase 2 command buffer: only buffer inside a real scene -- outside
        one, there's no larger batch to join, so execute immediately
        exactly like before (matches d3d_device7_Clear's own same rule). */
@@ -2518,6 +2569,7 @@ static void d3d_draw_common_strided_impl(d3d_device7_t *dev, uint32_t prim_type,
                                      const uint16_t *indices, uint32_t index_count)
 {
     if (sd == NULL || sd->position.data == NULL || vertex_count == 0) return;
+    d3d7_prepare_targets(dev, 1, 1);
     /* Phase 2 command buffer: only buffer inside a real scene -- outside
        one, there's no larger batch to join, so execute immediately
        exactly like before (matches d3d_device7_Clear's own same rule). */

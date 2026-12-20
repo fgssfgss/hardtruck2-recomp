@@ -2,6 +2,7 @@
 #define LONGROAD2_GL_THREAD_H
 
 #include <pthread.h>
+#include <stddef.h>
 
 /*
  * Real dedicated GL-issuer thread -- see [[project_gl_issuer_thread]].
@@ -72,31 +73,35 @@ void gl_thread_shutdown(void);
    function directly without ever calling render_init()). */
 void gl_thread_call(void (*fn)(void *arg), void *arg);
 
-/* Fire-and-forget sibling of gl_thread_call() -- submits fn(arg) to the
-   dedicated GL thread and returns immediately, WITHOUT waiting for it to
-   run. This is what makes real CPU/GPU overlap possible: the caller (the
-   game thread, at EndScene) can go on to record the next scene's draws
-   while the GL thread is still replaying the previous one -- see
-   [[project_gl_issuer_thread]]'s Phase 2 design.
+/* Fire-and-forget sibling of gl_thread_call(): queues fn(arg) on the GL
+   thread and returns at once with the job's sequence number (0 if it ran
+   inline: on the GL thread itself, or with no GL thread). Jobs run in the
+   order they were queued, calls included. This is what lets the game
+   thread run ahead of the GPU.
 
-   Two hard requirements on fn/arg, different from gl_thread_call's:
-   1. arg MUST be heap-allocated, owned by fn, and freed by fn itself
-      before it returns (a stack-allocated arg, safe for the synchronous
-      gl_thread_call, is NOT safe here -- the poster's own stack frame may
-      already be gone by the time fn actually runs).
-   2. fn must not read or write any real, live, concurrently-mutable state
-      (e.g. a device's own dev->state/render_target/textures, which the
-      calling thread may keep mutating for the NEXT scene right after this
-      call returns) -- it may only touch data that arg exclusively owns,
-      or a stable, GL-thread-exclusive shadow (see cmdbuf_flush's own
-      d3d_device7_t *replay_shadow for the concrete pattern this backs).
+   Requirements on fn/arg, unlike gl_thread_call's:
+   1. arg must stay valid until fn has run: heap-allocated and freed by fn,
+      or use gl_thread_post_copy below.
+   2. fn must not read or write state the calling thread goes on changing
+      (a device's dev->state, a surface's sync_state or buffer): only what
+      arg owns, or GL-thread-only state (cmdbuf_flush's replay_shadow).
 
-   Same same-thread bypass and not-yet-started/already-shut-down fallback
-   as gl_thread_call (both run fn(arg) inline in that case -- always safe
-   for post too, since there's no "later" to separate from "now"). Also
-   provides real depth-2 backpressure: see gl_thread.c's own comment on
-   where this blocks. */
-void gl_thread_post(void (*fn)(void *arg), void *arg);
+   Blocks only when the queue is full (hardtruck2-recomp: a FIFO, see
+   gl_thread.c; LongRoad2's single slot made every post wait for the job
+   before it). */
+unsigned long long gl_thread_post(void (*fn)(void *arg), void *arg);
+
+/* gl_thread_post with the arguments copied into the job (at most 160
+   bytes): fn gets a pointer to that copy, valid while it runs. */
+unsigned long long gl_thread_post_copy(void (*fn)(void *arg), const void *args, size_t size);
+
+/* Blocks until the job with this sequence number (from a post) has run.
+   0 returns at once. */
+void gl_thread_wait_seq(unsigned long long seq);
+
+/* 1 when the caller is the GL thread. ddraw's interop uses it: the replay
+   runs there and must leave surface state to the game thread. */
+int gl_thread_is_self(void);
 
 /* Blocks the caller until every job posted (gl_thread_post) or called
    (gl_thread_call) so far has fully finished running -- a real drain
@@ -110,6 +115,35 @@ void gl_thread_post(void (*fn)(void *arg), void *arg);
    surface Lock()'s GPU->CPU sync) gets this for free from gl_thread_
    call's own FIFO ordering and does NOT need to call this separately. */
 void gl_thread_wait_idle(void);
+
+/* For LONGROAD2_PERF_TRACE, per frame (gl_thread_perf_take resets):
+   how long callers sat blocked on the GL thread, by kind, and how the GL
+   thread spent its own time. */
+enum {
+    GL_WAIT_CALL,     /* gl_thread_call, its own job included */
+    GL_WAIT_SEQ,      /* gl_thread_wait_idle / wait_seq: a drain, a command-buffer slot */
+    GL_WAIT_PRESENT,  /* a present waiting for the previous one (render.c) */
+    GL_WAIT_FULL,     /* a post that found the queue full */
+    GL_WAIT_KINDS
+};
+enum {
+    GL_PERF_BUSY,     /* running jobs */
+    GL_PERF_SWAP,     /* in SDL_GL_SwapWindow (vblank, GPU) */
+    GL_PERF_PACE,     /* the LONGROAD2_FPS_LIMIT pacer's sleeps */
+    GL_PERF_KINDS
+};
+#define GL_CALL_FNS_OUT 4
+typedef struct {
+    double wait_ms[GL_WAIT_KINDS];
+    long wait_n[GL_WAIT_KINDS];
+    double gl_ms[GL_PERF_KINDS];
+    void *call_fn[GL_CALL_FNS_OUT];   /* what the calls ran, NULL-terminated */
+    long call_fn_n[GL_CALL_FNS_OUT];
+} gl_thread_perf_t;
+void gl_thread_perf_take(gl_thread_perf_t *out);
+/* GL thread only: add to one of the GL_PERF_* times. */
+void gl_thread_perf_note(int kind, double ms);
+void gl_thread_wait_seq_as(unsigned long long seq, int kind);
 
 /* Test-only: the dedicated GL thread's own pthread_t, valid once
    gl_thread_init() has returned. Lets a test's own dispatched callback

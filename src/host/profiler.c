@@ -43,7 +43,13 @@
 
 #include "profiler.h"
 
+/* Thread-local with HT2_PARALLEL (pcrecomp RECOMP_PARALLEL). The handler
+ * runs on the sampled thread (SIGEV_THREAD_ID), so it reads that thread's. */
+#ifdef RECOMP_PARALLEL
+extern _Thread_local uint32_t g_cur_func;
+#else
 extern uint32_t g_cur_func;
+#endif
 
 #define MAX_SAMPLES (1u << 20)
 #define MAX_THREADS 64

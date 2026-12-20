@@ -41,10 +41,13 @@ fi
 
 export LD_LIBRARY_PATH="$GAMEDIR/libs.${DEVICE_ARCH}:$LD_LIBRARY_PATH"
 export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
-# The game paces itself on the display's vsync; LONGROAD2_FPS_LIMIT=30 here
-# trades smoothness for a cooler, longer-running device.
-# One timing line per frame into log.txt (renderer vs the game's own code):
-#export LONGROAD2_PERF_TRACE=1
+# 30 frames a second: every second vblank on a 60 Hz panel. The game does
+# all its work once per frame, so this halves the CPU it needs; the frame
+# pacer sleeps while it waits (src/gfx/render.c). 0 = vsync only.
+export LONGROAD2_FPS_LIMIT="${LONGROAD2_FPS_LIMIT:-30}"
+# One timing line per frame into log.txt (renderer vs the game's own code).
+# NO_FINISH keeps the trace from making every frame wait for the GPU:
+#export LONGROAD2_PERF_TRACE=1 LONGROAD2_PERF_TRACE_NO_FINISH=1
 # Where the CPU goes: start a race within HT2_PROFILE_DELAY seconds of launch,
 # keep driving for HT2_PROFILE_SECONDS, then read profile.txt with
 # scripts/profile_report.py against the unstripped build-aarch64/ht2.

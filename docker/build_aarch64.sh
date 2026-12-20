@@ -42,7 +42,12 @@ fi
 
 "${run[@]}" "$image" bash -c '
     set -e
-    cmake -B build-aarch64 -G Ninja -DCMAKE_BUILD_TYPE=Release "$@"
+    # The device settings explicitly: an older build-aarch64 cache would keep
+    # its HT2_GEN_OPT=-O1 (CMakeLists.txt, "In-order ARM cores").
+    # HT2_PARALLEL: guest threads run at the same time (docs/STATUS.md, RK3326
+    # numbers); -DHT2_PARALLEL=OFF gives the single-lock build.
+    cmake -B build-aarch64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DHT2_GEN_OPT=-O2 \
+          -DHT2_CPU=cortex-a35 -DHT2_ICALL_TRACE=OFF -DHT2_PARALLEL=ON "$@"
     cmake --build build-aarch64 -j"$(nproc)"
     strip -o build-aarch64/ht2.aarch64 build-aarch64/ht2
 ' bash "$@"

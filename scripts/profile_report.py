@@ -42,6 +42,25 @@ def load_symbols(binary):
     return addrs, names
 
 
+def load_base(binary):
+    """The profiler writes ht2 PCs as offsets from the module's load base
+    (dladdr's dli_fbase). For a PIE that base is the link address 0, for a
+    non-PIE executable (the aarch64 build, -no-pie) it is the lowest PT_LOAD
+    address, 0x400000, which nm's addresses already include."""
+    import struct
+    with open(binary, "rb") as f:
+        h = f.read(64)
+        if h[:4] != b"\x7fELF" or h[4] != 2 or struct.unpack_from("<H", h, 16)[0] != 2:
+            return 0  # not a 64-bit ET_EXEC: PIE or shared, offsets are link addresses
+        phoff, = struct.unpack_from("<Q", h, 32)
+        phentsize, phnum = struct.unpack_from("<HH", h, 54)
+        f.seek(phoff)
+        ph = f.read(phentsize * phnum)
+    loads = [struct.unpack_from("<Q", ph, i * phentsize + 16)[0]
+             for i in range(phnum) if struct.unpack_from("<I", ph, i * phentsize)[0] == 1]
+    return min(loads) if loads else 0
+
+
 def load_guest_names():
     try:
         with open(os.path.join(ROOT, "work", "names.json")) as f:
@@ -58,16 +77,21 @@ def main():
     ap.add_argument("--top", type=int, default=40)
     ap.add_argument("--focus", action="append", default=[],
                     help="function (e.g. sub_005DB5C0): its callers and callees, inclusive")
+    ap.add_argument("--tree", type=float, metavar="PCT",
+                    help="top-down call tree of the main thread, nodes of at least PCT%%; "
+                         "a function already on the path (recursion) is folded into it")
+    ap.add_argument("--root", help="with --tree: start the tree at this function")
     a = ap.parse_args()
 
     addrs, names = load_symbols(a.bin)
+    base = load_base(a.bin)
     exe = os.path.basename(a.bin)
     guest = load_guest_names()
 
     def sym(loc):
         mod, _, off = loc.rpartition("+")
         if mod.startswith("ht2"):
-            i = bisect.bisect_right(addrs, int(off, 16)) - 1
+            i = bisect.bisect_right(addrs, int(off, 16) + base) - 1
             return names[i] if i >= 0 else "ht2:?"
         return "[%s]" % mod
 
@@ -178,6 +202,35 @@ def main():
         print("  callees (from the innermost call), inclusive:")
         for fn, c in callees.most_common(25):
             print("    %5.1f%%  %s" % (100 * c / C, label(fn)))
+    if a.tree is not None:
+        tree = {}
+        for st in stacks:
+            path = []
+            for fn in reversed(st):          # outermost first
+                if fn in path:               # recursion: stay at the first occurrence
+                    path = path[:path.index(fn) + 1]
+                    continue
+                path.append(fn)
+            if a.root:
+                if a.root not in path:
+                    continue
+                path = path[path.index(a.root):]
+            node = tree
+            for fn in path:
+                ent = node.setdefault(fn, [0, {}])
+                ent[0] += 1
+                node = ent[1]
+        lim = a.tree * C / 100
+        print("\n== main thread, top-down (nodes >= %.1f%%; %% of chained samples)" % a.tree)
+        def walk(node, depth):
+            for fn, (c, kids) in sorted(node.items(), key=lambda kv: -kv[1][0]):
+                if c < lim:
+                    continue
+                selfc = c - sum(k[0] for k in kids.values())
+                print("  %5.1f%% %5.1f%%  %s%s" % (100 * c / C, 100 * selfc / C,
+                                                  "  " * depth, label(fn)))
+                walk(kids, depth + 1)
+        walk(tree, 0)
 
 
 if __name__ == "__main__":

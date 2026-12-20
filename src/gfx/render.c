@@ -202,27 +202,120 @@ static void ensure_target_resolution_parsed(void)
    which would appear to work in testing but silently do nothing on the
    actual target hardware -- padding here works regardless of driver
    quirks or the display's real native refresh rate. */
+/* How the pacer meets its rate (ht2): it sleeps, it never spins, so a
+   capped frame costs the CPU nothing while it waits.
+   - With vsync on, the swap itself returns on a vblank. Sleeping a whole
+     frame period from before the previous swap, as this did, ended the
+     sleep anywhere around the vblank it was aiming at, and the swap then
+     waited for that one or the next: at 30 fps on a 60 Hz panel frames
+     came out 33 or 50 ms apart. Now the clock starts when the swap
+     returns, and the sleep ends half a refresh before the wanted vblank,
+     so the swap always lands on it, and the margin absorbs SDL_Delay's
+     millisecond granularity and a late wake-up.
+   - With vsync off (LONGROAD2_NO_VSYNC), a fixed-rate deadline that
+     advances by exactly one period per frame (1000/30 is 33.3 ms, not
+     33), and restarts from now after a frame that ran a period late, so a
+     stall is not followed by a burst. */
 static int g_fps_limit_checked = 0;
-static Uint32 g_fps_limit_frame_ms = 0; /* 0 = disabled */
-static Uint32 g_fps_limit_last_swap_ticks = 0;
+static double g_fps_limit_period = 0; /* seconds; 0 = disabled */
+static double g_fps_limit_vblank = 0; /* seconds per refresh; 0 = no vsync */
+static double g_fps_limit_mark = 0;   /* vsync: last swap's return; else: last deadline */
 static int g_fps_limit_has_last = 0;
+/* render_pace_next_present (ddraw's Flip, on the game's thread) sets
+   g_pace_requested; the next present request takes it into its job, and the
+   job sets g_fps_limit_this_present on the GL thread. With presents queued
+   (render_present_gl_target), a flag both threads shared could be taken
+   by the wrong present. */
+static int g_pace_requested = 0;          /* game thread */
+static int g_fps_limit_this_present = 0;  /* GL thread */
+
+void render_pace_next_present(void)
+{
+    g_pace_requested = 1;
+}
+static int pace_take_request(void)
+{
+    int r = g_pace_requested;
+    g_pace_requested = 0;
+    return r;
+}
+
+static double pace_now(void)
+{
+    return (double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency();
+}
+
+static void pace_sleep_until(double t)
+{
+    double left = t - pace_now();
+    if (left > 0.0005) {
+        double t0 = pace_now();
+        SDL_Delay((Uint32)(left * 1000.0));
+        gl_thread_perf_note(GL_PERF_PACE, (pace_now() - t0) * 1000.0);
+    }
+}
+
+/* SDL_GL_SwapWindow, timed for LONGROAD2_PERF_TRACE's gl_thread= column:
+   with vsync it is the wait for the vblank and for the GPU to catch up. */
+static void timed_swap(void)
+{
+    double t0 = pace_now();
+    SDL_GL_SwapWindow(g_window);
+    gl_thread_perf_note(GL_PERF_SWAP, (pace_now() - t0) * 1000.0);
+}
+
+/* render_init, once the swap interval is known. */
+static void frame_pace_init(void)
+{
+    g_fps_limit_checked = 1;
+    const char *v = getenv("LONGROAD2_FPS_LIMIT");
+    int fps = (v != NULL) ? atoi(v) : 0;
+    g_fps_limit_period = (fps > 0) ? 1.0 / fps : 0;
+    g_fps_limit_vblank = 0;
+    if (SDL_GL_GetSwapInterval() != 0) {
+        SDL_DisplayMode mode;
+        int hz = 60;
+        if (g_window != NULL && SDL_GetWindowDisplayMode(g_window, &mode) == 0 && mode.refresh_rate > 0)
+            hz = mode.refresh_rate;
+        g_fps_limit_vblank = 1.0 / hz;
+        /* At or above the refresh rate vsync is the cap already. */
+        if (g_fps_limit_period <= g_fps_limit_vblank * 1.01) g_fps_limit_period = 0;
+    }
+}
 
 static void frame_pace_wait(void)
 {
-    if (!g_fps_limit_checked) {
-        g_fps_limit_checked = 1;
-        const char *v = getenv("LONGROAD2_FPS_LIMIT");
-        int fps = (v != NULL) ? atoi(v) : 0;
-        g_fps_limit_frame_ms = (fps > 0) ? (Uint32)(1000 / fps) : 0;
+    if (!g_fps_limit_checked) frame_pace_init();
+    if (g_fps_limit_period == 0 || !g_fps_limit_this_present || !g_fps_limit_has_last) return;
+    if (g_fps_limit_vblank > 0) {
+        pace_sleep_until(g_fps_limit_mark + g_fps_limit_period - g_fps_limit_vblank * 0.5);
+        return;
     }
-    if (g_fps_limit_frame_ms == 0) return;
+    double target = g_fps_limit_mark + g_fps_limit_period;
+    double now = pace_now();
+    if (now > target + g_fps_limit_period) target = now;
+    else pace_sleep_until(target);
+    g_fps_limit_mark = target;
+}
 
-    if (g_fps_limit_has_last) {
-        Uint32 now = SDL_GetTicks();
-        Uint32 elapsed = now - g_fps_limit_last_swap_ticks; /* unsigned -- wraps safely across SDL_GetTicks()'s ~49-day rollover */
-        if (elapsed < g_fps_limit_frame_ms) SDL_Delay(g_fps_limit_frame_ms - elapsed);
+/* Right after each SDL_GL_SwapWindow that frame_pace_wait preceded. */
+static void frame_pace_swapped(void)
+{
+    if (g_fps_limit_period == 0 || !g_fps_limit_this_present) return;
+    g_fps_limit_this_present = 0;
+    if (g_fps_limit_vblank > 0) {
+        double now = pace_now(), due = g_fps_limit_mark + g_fps_limit_period;
+        /* A swap that came back well before its vblank did not wait for one
+           (a driver that reports vsync and ignores it, SDL's offscreen
+           driver): sleep the rest of the period here instead. */
+        if (g_fps_limit_has_last && now < due - g_fps_limit_vblank * 0.25) {
+            pace_sleep_until(due);
+            now = due;
+        }
+        g_fps_limit_mark = now;
+    } else if (!g_fps_limit_has_last) {
+        g_fps_limit_mark = pace_now();
     }
-    g_fps_limit_last_swap_ticks = SDL_GetTicks();
     g_fps_limit_has_last = 1;
 }
 
@@ -395,9 +488,12 @@ int render_init(int width, int height, const char *title)
         SDL_GL_SetSwapInterval(1);
     }
     const char *fps_limit_env = getenv("LONGROAD2_FPS_LIMIT");
+    frame_pace_init();
     if (fps_limit_env != NULL && atoi(fps_limit_env) > 0) {
-        fprintf(stderr, "render_init: swap interval=%d, fps limit=%d\n",
-                SDL_GL_GetSwapInterval(), atoi(fps_limit_env));
+        fprintf(stderr, "render_init: swap interval=%d, fps limit=%d (%s)\n",
+                SDL_GL_GetSwapInterval(), atoi(fps_limit_env),
+                g_fps_limit_period == 0 ? "vsync is already the cap" :
+                g_fps_limit_vblank > 0 ? "every Nth vblank" : "timed");
     } else {
         fprintf(stderr, "render_init: swap interval=%d, fps limit=off\n", SDL_GL_GetSwapInterval());
     }
@@ -945,7 +1041,8 @@ static void render_present_rgba_impl(const uint8_t *rgba, int width, int height,
     present_trace("rgba", win_w, win_h);
     present_dump_frame_if_enabled(win_w, win_h);
     frame_pace_wait();
-    SDL_GL_SwapWindow(g_window);
+    timed_swap();
+    frame_pace_swapped();
 }
 
 static void render_present_gl_target_impl(gl_target_t *t)
@@ -1013,7 +1110,8 @@ static void render_present_gl_target_impl(gl_target_t *t)
 
     present_dump_frame_if_enabled(win_w, win_h);
     frame_pace_wait();
-    SDL_GL_SwapWindow(g_window);
+    timed_swap();
+    frame_pace_swapped();
 }
 
 static void render_present_paletted_impl(const uint8_t *indices, int width, int height, int row_stride_px,
@@ -1079,7 +1177,8 @@ static void render_present_paletted_impl(const uint8_t *indices, int width, int 
     present_trace("paletted", win_w, win_h);
     present_dump_frame_if_enabled(win_w, win_h);
     frame_pace_wait();
-    SDL_GL_SwapWindow(g_window);
+    timed_swap();
+    frame_pace_swapped();
 }
 
 int render_should_quit(void)
@@ -1222,14 +1321,21 @@ static void gl_target_upload_rgba_impl(gl_target_t *t, const uint8_t *rgba, int 
    (RGB888, XRGB8888, XRGB1555, ...) already produces via the CPU
    unpack_rgba path elsewhere in this codebase, so this needs no shader
    changes to look identical to that path's output. */
-static int gl_target_ensure_native565_impl(gl_target_t *t, int w, int h)
+/* hardtruck2-recomp: t->native565 is the kind of 16-bit storage, 0 for
+   RGBA8: GL_TARGET_NATIVE_565, or GL_TARGET_NATIVE_4444 for the game's
+   ARGB4444 textures (the race streams them in while driving; converting
+   each to RGBA8 on the CPU was 7% of the game thread on the RK3326). */
+static int gl_target_ensure_native16_impl(gl_target_t *t, int w, int h, int kind)
 {
     if (t == NULL || w <= 0 || h <= 0 || t->fbo != 0) return 0;
-    if (t->tex != 0 && t->w == w && t->h == h && t->native565) return 1;
+    if (t->tex != 0 && t->w == w && t->h == h && t->native565 == kind) return 1;
 
     if (t->tex == 0) glGenTextures(1, &t->tex);
     gl_state_bind_texture_2d(GL_TEXTURE0, t->tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
+    if (kind == GL_TARGET_NATIVE_4444)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, NULL);
+    else
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
     gl_state_note_tex_size(t->tex, w, h);
     /* Through gl_state_set_tex_parameters -- see gl_target_ensure's own
        identical conversion just above for why. */
@@ -1237,11 +1343,11 @@ static int gl_target_ensure_native565_impl(gl_target_t *t, int w, int h)
 
     t->w = w;
     t->h = h;
-    t->native565 = 1;
+    t->native565 = kind;
     return 1;
 }
 
-static void gl_target_upload_native565_impl(gl_target_t *t, const uint8_t *rgb565, int w, int h)
+static void gl_target_upload_native16_impl(gl_target_t *t, const uint8_t *rgb565, int w, int h)
 {
     if (t == NULL || rgb565 == NULL || t->tex == 0) return;
     gl_state_bind_texture_2d(GL_TEXTURE0, t->tex);
@@ -1261,7 +1367,10 @@ static void gl_target_upload_native565_impl(gl_target_t *t, const uint8_t *rgb56
        regardless of bytes-per-pixel; restored to GL's own default right
        after so nothing else touches a changed global default. */
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, rgb565);
+    if (t->native565 == GL_TARGET_NATIVE_4444)
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, rgb565);
+    else
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, rgb565);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 }
 
@@ -1340,6 +1449,11 @@ static const char *k_blit_fs =
    the point, not the data size (which was always trivial). */
 static GLuint g_blit_uv_vbo = 0;
 
+/* hardtruck2-recomp: set once the blit program exists, so the game
+   thread can tell that a gl_target_blit will draw without asking the GL
+   thread (gl_target_blit below). */
+static int g_blit_ready = 0;
+
 static int ensure_blit_resources(void)
 {
     if (!ensure_quad_pos_vbo()) return 0;
@@ -1384,6 +1498,7 @@ static int ensure_blit_resources(void)
     g_blit_unif_use_ck = glGetUniformLocation(prog, "u_use_colorkey");
     g_blit_unif_ck_low = glGetUniformLocation(prog, "u_ck_low");
     g_blit_unif_ck_high = glGetUniformLocation(prog, "u_ck_high");
+    __atomic_store_n(&g_blit_ready, 1, __ATOMIC_RELEASE);
     return 1;
 }
 
@@ -1571,43 +1686,55 @@ void render_clear_and_swap(float r, float g, float b)
     gl_thread_call(render_clear_and_swap_trampoline, &a);
 }
 
-typedef struct { const uint8_t *rgba; int width, height, row_stride_px; } render_present_rgba_args_t;
+typedef struct { const uint8_t *rgba; int width, height, row_stride_px; int paced; } render_present_rgba_args_t;
 static void render_present_rgba_trampoline(void *arg)
 {
     render_present_rgba_args_t *a = (render_present_rgba_args_t *)arg;
+    g_fps_limit_this_present = a->paced;
     render_present_rgba_impl(a->rgba, a->width, a->height, a->row_stride_px);
 }
 void render_present_rgba(const uint8_t *rgba, int width, int height, int row_stride_px)
 {
-    render_present_rgba_args_t a = { rgba, width, height, row_stride_px };
+    render_present_rgba_args_t a = { rgba, width, height, row_stride_px, pace_take_request() };
     gl_thread_call(render_present_rgba_trampoline, &a);
 }
 
-typedef struct { gl_target_t *t; } render_present_gl_target_args_t;
+typedef struct { gl_target_t *t; int paced; } render_present_gl_target_args_t;
 static void render_present_gl_target_trampoline(void *arg)
 {
     render_present_gl_target_args_t *a = (render_present_gl_target_args_t *)arg;
+    g_fps_limit_this_present = a->paced;
     render_present_gl_target_impl(a->t);
 }
+/* hardtruck2-recomp: queued, not waited for. The GL thread draws the frame,
+   paces and swaps while the game thread runs the next one. It waits only
+   for the PREVIOUS frame's present, so it is never more than one frame
+   ahead of the screen (input latency, and memory for queued work). t must
+   outlive the job: it is a surface's own target, and destroying one goes
+   through the same queue. */
 void render_present_gl_target(gl_target_t *t)
 {
-    render_present_gl_target_args_t a = { t };
-    gl_thread_call(render_present_gl_target_trampoline, &a);
+    static unsigned long long last_present;
+    render_present_gl_target_args_t a = { t, pace_take_request() };
+    gl_thread_wait_seq_as(last_present, GL_WAIT_PRESENT);
+    last_present = gl_thread_post_copy(render_present_gl_target_trampoline, &a, sizeof a);
 }
 
 typedef struct {
     const uint8_t *indices; int width, height, row_stride_px;
     const uint8_t *palette_rgba256;
+    int paced;
 } render_present_paletted_args_t;
 static void render_present_paletted_trampoline(void *arg)
 {
     render_present_paletted_args_t *a = (render_present_paletted_args_t *)arg;
+    g_fps_limit_this_present = a->paced;
     render_present_paletted_impl(a->indices, a->width, a->height, a->row_stride_px, a->palette_rgba256);
 }
 void render_present_paletted(const uint8_t *indices, int width, int height, int row_stride_px,
                               const uint8_t *palette_rgba256)
 {
-    render_present_paletted_args_t a = { indices, width, height, row_stride_px, palette_rgba256 };
+    render_present_paletted_args_t a = { indices, width, height, row_stride_px, palette_rgba256, pace_take_request() };
     gl_thread_call(render_present_paletted_trampoline, &a);
 }
 
@@ -1617,8 +1744,20 @@ static void gl_target_ensure_trampoline(void *arg)
     gl_target_ensure_args_t *a = (gl_target_ensure_args_t *)arg;
     gl_target_ensure_impl(a->t, a->w, a->h, a->as_render_target);
 }
+/* hardtruck2-recomp: the game thread answers "already there" itself, the
+   common case (every Blt and draw ensures its targets), without a round
+   trip to the GL thread. Only creating or resizing GL objects goes there,
+   synchronously, so these fields are written only while the game thread
+   waits for it, and reading them here is safe. */
+static int gl_target_ensure_satisfied(const gl_target_t *t, int w, int h, int as_render_target)
+{
+    return t != NULL && t->tex != 0 && t->w == w && t->h == h && !t->native565 &&
+           (!as_render_target || t->fbo != 0);
+}
 void gl_target_ensure(gl_target_t *t, int w, int h, int as_render_target)
 {
+    if (t == NULL || w <= 0 || h <= 0) return;
+    if (gl_target_ensure_satisfied(t, w, h, as_render_target)) return;
     gl_target_ensure_args_t a = { t, w, h, as_render_target };
     gl_thread_call(gl_target_ensure_trampoline, &a);
 }
@@ -1652,22 +1791,40 @@ static void gl_target_upload_rgba_trampoline(void *arg)
 {
     gl_target_upload_rgba_args_t *a = (gl_target_upload_rgba_args_t *)arg;
     gl_target_upload_rgba_impl(a->t, a->rgba, a->w, a->h);
+    free((void *)a->rgba);
 }
+/* hardtruck2-recomp: queued with a copy of the pixels, which the caller may
+   reuse at once (ddraw's scratch buffer). The target is ensured first, on
+   this thread, so the queued job only uploads. */
 void gl_target_upload_rgba(gl_target_t *t, const uint8_t *rgba, int w, int h)
 {
-    gl_target_upload_rgba_args_t a = { t, rgba, w, h };
-    gl_thread_call(gl_target_upload_rgba_trampoline, &a);
+    if (t == NULL || rgba == NULL || w <= 0 || h <= 0) return;
+    gl_target_ensure(t, w, h, 0);
+    if (t->tex == 0) return;
+    size_t bytes = (size_t)w * (size_t)h * 4u;
+    uint8_t *copy = malloc(bytes);
+    if (copy == NULL) return;
+    memcpy(copy, rgba, bytes);
+    gl_target_upload_rgba_args_t a = { t, copy, w, h };
+    gl_thread_post_copy(gl_target_upload_rgba_trampoline, &a, sizeof a);
 }
 
-typedef struct { gl_target_t *t; int w, h; int result; } gl_target_ensure_native565_args_t;
+typedef struct { gl_target_t *t; int w, h, kind; int result; } gl_target_ensure_native565_args_t;
 static void gl_target_ensure_native565_trampoline(void *arg)
 {
     gl_target_ensure_native565_args_t *a = (gl_target_ensure_native565_args_t *)arg;
-    a->result = gl_target_ensure_native565_impl(a->t, a->w, a->h);
+    a->result = gl_target_ensure_native16_impl(a->t, a->w, a->h, a->kind);
 }
 int gl_target_ensure_native565(gl_target_t *t, int w, int h)
 {
-    gl_target_ensure_native565_args_t a = { t, w, h, 0 };
+    return gl_target_ensure_native16(t, w, h, GL_TARGET_NATIVE_565);
+}
+int gl_target_ensure_native16(gl_target_t *t, int w, int h, int kind)
+{
+    /* Answered here when nothing needs creating (see gl_target_ensure). */
+    if (t == NULL || w <= 0 || h <= 0 || t->fbo != 0) return 0;
+    if (t->tex != 0 && t->w == w && t->h == h && t->native565 == kind) return 1;
+    gl_target_ensure_native565_args_t a = { t, w, h, kind, 0 };
     gl_thread_call(gl_target_ensure_native565_trampoline, &a);
     return a.result;
 }
@@ -1676,12 +1833,28 @@ typedef struct { gl_target_t *t; const uint8_t *rgb565; int w, h; } gl_target_up
 static void gl_target_upload_native565_trampoline(void *arg)
 {
     gl_target_upload_native565_args_t *a = (gl_target_upload_native565_args_t *)arg;
-    gl_target_upload_native565_impl(a->t, a->rgb565, a->w, a->h);
+    if (a->t->native565 == GL_TARGET_NATIVE_4444) {
+        /* D3D's A4R4G4B4 to GL's R4G4B4A4: rotate each pixel by a nibble.
+           Here, on the GL thread, on the job's own copy. */
+        uint16_t *p = (uint16_t *)(uintptr_t)a->rgb565;
+        size_t n = (size_t)a->w * (size_t)a->h;
+        for (size_t i = 0; i < n; i++) p[i] = (uint16_t)((p[i] << 4) | (p[i] >> 12));
+    }
+    gl_target_upload_native16_impl(a->t, a->rgb565, a->w, a->h);
+    free((void *)a->rgb565);
 }
+/* hardtruck2-recomp: queued with a copy, like gl_target_upload_rgba (the
+   source is the surface's own buffer in guest memory, which the game goes
+   on writing). Tightly packed: w * 2 bytes a row. */
 void gl_target_upload_native565(gl_target_t *t, const uint8_t *rgb565, int w, int h)
 {
-    gl_target_upload_native565_args_t a = { t, rgb565, w, h };
-    gl_thread_call(gl_target_upload_native565_trampoline, &a);
+    if (t == NULL || rgb565 == NULL || w <= 0 || h <= 0 || t->tex == 0) return;
+    size_t bytes = (size_t)w * (size_t)h * 2u;
+    uint8_t *copy = malloc(bytes);
+    if (copy == NULL) return;
+    memcpy(copy, rgb565, bytes);
+    gl_target_upload_native565_args_t a = { t, copy, w, h };
+    gl_thread_post_copy(gl_target_upload_native565_trampoline, &a, sizeof a);
 }
 
 typedef struct {
@@ -1697,10 +1870,35 @@ static void gl_target_blit_trampoline(void *arg)
                                      a->src, a->src_x, a->src_y, a->src_w, a->src_h,
                                      a->use_colorkey, a->ck_low, a->ck_high);
 }
+/* hardtruck2-recomp: queued when the game thread can tell it will draw
+   (both targets exist, the rects are not empty, the blit program is
+   built), which is every Blt after the first. The colour key is copied
+   into the job. Otherwise synchronous, for the real result. */
+typedef struct {
+    gl_target_t *dst; int dst_x, dst_y, dst_w, dst_h;
+    gl_target_t *src; int src_x, src_y, src_w, src_h;
+    int use_colorkey; uint8_t ck_low[3], ck_high[3];
+} gl_target_blit_job_t;
+static void gl_target_blit_job_run(void *arg)
+{
+    gl_target_blit_job_t *a = (gl_target_blit_job_t *)arg;
+    gl_target_blit_impl(a->dst, a->dst_x, a->dst_y, a->dst_w, a->dst_h,
+                        a->src, a->src_x, a->src_y, a->src_w, a->src_h,
+                        a->use_colorkey, a->ck_low, a->ck_high);
+}
 int gl_target_blit(gl_target_t *dst, int dst_x, int dst_y, int dst_w, int dst_h,
                     gl_target_t *src, int src_x, int src_y, int src_w, int src_h,
                     int use_colorkey, const uint8_t ck_low[3], const uint8_t ck_high[3])
 {
+    if (dst != NULL && src != NULL && dst->fbo != 0 && src->tex != 0 &&
+        dst_w > 0 && dst_h > 0 && src_w > 0 && src_h > 0 &&
+        __atomic_load_n(&g_blit_ready, __ATOMIC_ACQUIRE)) {
+        gl_target_blit_job_t j = { dst, dst_x, dst_y, dst_w, dst_h, src, src_x, src_y, src_w, src_h,
+                                   use_colorkey, {0}, {0} };
+        if (use_colorkey) { memcpy(j.ck_low, ck_low, 3); memcpy(j.ck_high, ck_high, 3); }
+        gl_thread_post_copy(gl_target_blit_job_run, &j, sizeof j);
+        return 1;
+    }
     gl_target_blit_args_t a = { dst, dst_x, dst_y, dst_w, dst_h,
                                  src, src_x, src_y, src_w, src_h,
                                  use_colorkey, ck_low, ck_high, 0 };
@@ -1717,9 +1915,21 @@ static void gl_target_clear_rect_trampoline(void *arg)
     gl_target_clear_rect_args_t *a = (gl_target_clear_rect_args_t *)arg;
     a->result = gl_target_clear_rect_impl(a->dst, a->dst_x, a->dst_y, a->dst_w, a->dst_h, a->rgba);
 }
+/* hardtruck2-recomp: queued when it will clear (see gl_target_blit). */
+typedef struct { gl_target_t *dst; int dst_x, dst_y, dst_w, dst_h; uint8_t rgba[4]; } gl_target_clear_rect_job_t;
+static void gl_target_clear_rect_job_run(void *arg)
+{
+    gl_target_clear_rect_job_t *a = (gl_target_clear_rect_job_t *)arg;
+    gl_target_clear_rect_impl(a->dst, a->dst_x, a->dst_y, a->dst_w, a->dst_h, a->rgba);
+}
 int gl_target_clear_rect(gl_target_t *dst, int dst_x, int dst_y, int dst_w, int dst_h,
                           const uint8_t rgba[4])
 {
+    if (dst != NULL && dst->fbo != 0 && dst_w > 0 && dst_h > 0) {
+        gl_target_clear_rect_job_t j = { dst, dst_x, dst_y, dst_w, dst_h, { rgba[0], rgba[1], rgba[2], rgba[3] } };
+        gl_thread_post_copy(gl_target_clear_rect_job_run, &j, sizeof j);
+        return 1;
+    }
     gl_target_clear_rect_args_t a = { dst, dst_x, dst_y, dst_w, dst_h, rgba, 0 };
     gl_thread_call(gl_target_clear_rect_trampoline, &a);
     return a.result;

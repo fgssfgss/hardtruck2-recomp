@@ -327,6 +327,8 @@ typedef struct render_cmd_s render_cmd_t;
    turns owning synchronously. Every field here is EXACTLY what used to
    live directly on d3d_device7_t -- same growth/reuse-across-scenes
    discipline, just now duplicated once. */
+#define CMDBUF_SLOTS 12
+
 typedef struct {
     render_cmd_t *cmd_buf;
     uint32_t cmd_count, cmd_capacity;
@@ -336,6 +338,10 @@ typedef struct {
     uint32_t state_snapshot_count, state_snapshot_capacity;
     d3d_state_t *cmdbuf_last_snapshot;
     uint64_t cmdbuf_last_snapshot_generation;
+    /* hardtruck2-recomp: the GL-thread job replaying this slot (0: none
+       pending). Recording into the slot waits for it: the queue no longer
+       guarantees that by itself (gl_thread.c). */
+    unsigned long long replay_seq;
 } cmdbuf_slot_t;
 
 typedef struct d3d_device7 {
@@ -365,7 +371,11 @@ typedef struct d3d_device7 {
        being flipped INTO is never still in use by an older, not-yet-
        finished replay by the time recording starts writing into it
        again -- see d3d7_cmdbuf.c's cmdbuf_flush for the exact argument. */
-    cmdbuf_slot_t cmdbuf_slots[2];
+    /* hardtruck2-recomp: a ring of CMDBUF_SLOTS, not two. Hard Truck 2
+       flushes four times a frame (two scenes, two clears outside one), so
+       with two slots recording waited for the replay from half a frame
+       back, which sits behind the last present and its vblank. */
+    cmdbuf_slot_t cmdbuf_slots[CMDBUF_SLOTS];
     int cmdbuf_recording_slot;
 
     /* GL-thread-EXCLUSIVE shadow of state/render_target/textures/

@@ -161,6 +161,90 @@ def local_regs(code):
     return head + "    RECOMP_REGS_OUT();\n" + brace + tail
 
 
+REGS = ("eax", "ecx", "edx", "ebx", "esp", "esi", "edi", "ebp")
+# Macros the lifter passes a register to by value: an argument there is a
+# read. A register handed to any other call-like name (CPUID, a new macro)
+# counts as written, which is the safe side.
+_READ_MACROS = {"MEM8", "MEM16", "MEM32", "MEM64", "MEMF", "MEMD", "ADDR", "PUSH32",
+                "PUSH16", "LO8", "HI8", "LO16", "recomp_flags_pack", "recomp_rep_movs",
+                "RECOMP_ICALL", "RECOMP_ITAIL", "MEMSET32", "MEMSET16", "MEMSET8", "FPU_CMP",
+                "memset", "fp_ld80", "fp_st80", "ATOMIC_XCHG", "ATOMIC_FETCH_ADD",
+                "ATOMIC_CMPXCHG", "POP32_VAL", "POP16_VAL"}
+
+
+def regs_written(code):
+    """The registers a lifted body assigns, as RECOMP_REGS_W's bit mask
+    (recomp_types.h): RECOMP_REGS_OUT writes back only those, since a
+    register the body never assigns still equals its global wherever the
+    body leaves. Read off the C text: an assignment (=, op=, ++, --), a
+    SET_LO8/SET_HI8/SET_LO16, its address taken, or an argument to a macro
+    not known to read it. PUSHAD/POPAD/CPUID write them all."""
+    if re.search(r"\b(PUSHAD|POPAD|CPUID)\(", code):
+        return 0xFF
+    mask = 1 | 16          # eax and esp: nearly always, and the call macros write them
+    for bit, r in enumerate(REGS):
+        if mask & (1 << bit):
+            continue
+        if not re.search(rf"\b{r}\b", code):
+            continue
+        if (re.search(rf"\b{r}\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)", code)
+                or re.search(rf"\b{r}\s*(?:\+\+|--)|(?:\+\+|--)\s*{r}\b", code)
+                or re.search(rf"\bSET_(?:LO8|HI8|LO16)\(\s*{r}\b", code)
+                or re.search(rf"&\s*{r}\b(?!\s*[-+*/%&|^)<>=!])", code) and
+                   re.search(rf"[(,=]\s*&\s*{r}\b", code)):
+            mask |= 1 << bit
+            continue
+        # Every call-like use: the innermost name before the register.
+        for m in re.finditer(rf"\b{r}\b", code):
+            depth, i, name = 0, m.start() - 1, None
+            while i >= 0 and code[i] != "\n":
+                c = code[i]
+                if c == ")":
+                    depth += 1
+                elif c == "(":
+                    if depth == 0:
+                        n = re.search(r"([A-Za-z_][A-Za-z_0-9]*)\s*$", code[:i])
+                        name = n.group(1) if n else ""
+                        if name not in ("", "if", "while", "for", "switch", "return", "sizeof"):
+                            break
+                        name = None
+                    else:
+                        depth -= 1
+                i -= 1
+            if name is not None and name not in _READ_MACROS and not name.startswith(("TEST_", "CMP_")) \
+                    and not name.startswith(("uint", "int")):
+                mask |= 1 << bit
+                break
+    return mask
+
+
+_FLAG_WRITE = re.compile(r"\b(?:_flag_[kab]|_cf)\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)"
+                         r"|(?:\+\+|--)\s*(?:_flag_[kab]|_cf)\b|&\s*(?:_flag_[kab]|_cf)\b")
+
+
+def flags_written(code):
+    """Whether a lifted body sets any flag: an assignment to one of the flag
+    locals outside their declarations (the lifter writes every flag update
+    as one; the macros it passes them to only read them)."""
+    return any(_FLAG_WRITE.search(line) for line in code.splitlines()
+               if not line.lstrip().startswith("uint32_t _"))
+
+
+def regs_mask_wrap(code):
+    """Brackets a body with its RECOMP_REGS_W (see regs_written) and, when
+    it sets no flag, RECOMP_FLAGS_W 0 (recomp_types.h)."""
+    w = regs_written(code)
+    fw = flags_written(code)
+    head, tail = "", ""
+    if w != 0xFF:
+        head += f"#undef RECOMP_REGS_W\n#define RECOMP_REGS_W 0x{w:02X}u\n"
+        tail += "#undef RECOMP_REGS_W\n#define RECOMP_REGS_W 0xFFu\n"
+    if not fw:
+        head += "#undef RECOMP_FLAGS_W\n#define RECOMP_FLAGS_W 0\n"
+        tail += "#undef RECOMP_FLAGS_W\n#define RECOMP_FLAGS_W 1\n"
+    return f"{head}{code}\n{tail}" if head else code
+
+
 def cmd_lift(only=None):
     import pefile
     from lift32 import Lifter
@@ -245,6 +329,10 @@ def cmd_lift(only=None):
                 code = local_regs(lifter.lift_function(rebuild(md, img, base, fd)))
                 if L.get("x87_cache") and x87_lo <= a <= x87_hi:
                     code = x87cache.rewrite(code)
+                if os.environ.get("HT2_REGS_W", "1") != "0":
+                    code = regs_mask_wrap(code)
+                    stats["regs_masked"] += "#define RECOMP_REGS_W 0x" in code
+                    stats["flags_masked"] += "#define RECOMP_FLAGS_W 0" in code
                 if a in hooks:
                     head = f"void sub_{a:08X}(void)"
                     assert head in code, f"0x{a:08X}: no '{head}' to hook"

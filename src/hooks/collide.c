@@ -53,8 +53,10 @@ static int g_mode = -1;
 static int g_stats;
 static uint64_t g_calls, g_tested, g_culled, g_wrong, g_ndiff;
 static uint64_t g_field_diff[Q_WORDS];
-static int g_depth;          /* hooked query frames on the stack */
-static int g_cull_on = 1;    /* mode 3 turns it off for its reference run */
+/* Per thread: with HT2_PARALLEL guest threads run lifted code at the same
+ * time, and each has its own query stack. */
+static _Thread_local int g_depth;          /* hooked query frames on the stack */
+static _Thread_local int g_cull_on = 1;    /* mode 3 turns it off for its reference run */
 static uint64_t g_top, g_top_hits, g_e2e_diff, g_e2e_field[Q_WORDS];
 
 static void *stats_thread(void *arg) {

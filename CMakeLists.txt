@@ -30,7 +30,36 @@ endif()
 set(HT2_MEM_BASE "${_ht2_base_default}" CACHE STRING "host address of guest VA 0 (64-bit)")
 # Everything here was written for x86, where char is signed; on ARM it is not.
 add_compile_options(-fsigned-char)
-set(HT2_GEN_OPT "-O1" CACHE STRING "optimisation for the 3.7M lines of lifted C")
+# In-order ARM cores (the RK3326's Cortex-A35, the A53/A55 of most
+# handhelds) run instructions in the order the compiler wrote them: a load
+# followed straight away by its use stalls the pipe for the load's latency.
+# GCC's -O1 does no instruction scheduling at all, which an out-of-order x86
+# shrugs off (-O2 measured no faster on the PC) and an A35 does not:
+# llvm-mca's A35 model runs the lifted dot product and matrix multiply 1.7x
+# faster at -O2 -mcpu=cortex-a35. The A35 code runs on any ARMv8-A core.
+# And no PIE there: aarch64 PIE code reaches every global it does not define
+# (the guest registers g_eax..g_ebp, g_cur_func, the call-trace ring) through
+# the GOT, one more dependent load per access; 16% of the instructions of a
+# call-heavy lifted function (0x005F1190) were those.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+  set(HT2_CPU "cortex-a35" CACHE STRING "aarch64 -mcpu (empty: the compiler's default)")
+  if(HT2_CPU)
+    add_compile_options(-mcpu=${HT2_CPU})
+  endif()
+  set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
+  add_compile_options(-fno-pie)
+  add_link_options(-no-pie)
+  set(_ht2_gen_opt_default "-O2")
+  set(_ht2_icall_trace_default OFF)
+else()
+  set(_ht2_gen_opt_default "-O1")
+  set(_ht2_icall_trace_default ON)
+endif()
+set(HT2_GEN_OPT "${_ht2_gen_opt_default}" CACHE STRING "optimisation for the 3.7M lines of lifted C")
+# The ring of recent indirect-call targets a crash report prints: about
+# twenty instructions on every indirect call, and the scene walks are made of
+# them. Kept for desktop builds, where crashes get debugged.
+option(HT2_ICALL_TRACE "record recent indirect calls for crash reports" ${_ht2_icall_trace_default})
 # For the profiler's call chains (HT2_PROFILE): every function keeps a frame
 # record, and no lifted function disappears into its caller or a tail call,
 # so a sample's chain of return addresses names each guest function on it.
@@ -75,6 +104,21 @@ option(HT2_X87_WINDOW "x87 stack as a sliding window (fast), not a shifted array
 if(HT2_X87_WINDOW)
   list(APPEND MEM_DEFS RECOMP_X87_WINDOW)
 endif()
+# Guest threads run lifted code at the same time, each with its own
+# registers (thread-local), as on a multi-core CPU. win32hle's lock then
+# guards only its own state (the shims), not the machine: no handing the
+# machine over at every import while another thread waits, which cost the
+# main thread ~15% of its time on the RK3326. Lifted code, win32hle and the
+# shims must agree, so it rides with MEM_DEFS too.
+option(HT2_PARALLEL "guest threads run in parallel (pcrecomp RECOMP_PARALLEL)" OFF)
+if(HT2_PARALLEL)
+  list(APPEND MEM_DEFS RECOMP_PARALLEL)
+  # Every thread-local is defined in the executable itself, so the cheapest
+  # model applies: an offset from the thread pointer. GCC's default for an
+  # extern one in non-PIC code goes through the GOT first, a load more on
+  # every guest-register access.
+  add_compile_options(-ftls-model=local-exec)
+endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
@@ -105,6 +149,22 @@ endif()
 # bring-up for a lot of build time. -fno-strict-aliasing: guest memory is
 # accessed through every width at once.
 target_compile_options(ht2_gen PRIVATE -w ${HT2_GEN_OPT} -fno-strict-aliasing -fwrapv)
+# config/overrides.txt is reached through the dispatch table (run_lift.py
+# makes the overridden sub_X itself call the replacement), and win32hle's
+# recomp_lookup_manual answers NULL for every VA: the out-of-line call to it
+# before every indirect call only spilled the caller's live values.
+target_compile_definitions(ht2_gen PRIVATE RECOMP_NO_MANUAL_LOOKUP)
+if(NOT HT2_ICALL_TRACE)
+  target_compile_definitions(ht2_gen PRIVATE RECOMP_NO_ICALL_TRACE)
+endif()
+# Each lifted function writes back only the registers it assigns
+# (run_lift.py regs_written, pcrecomp RECOMP_REGS_W). HT2_REGS_CHECK verifies
+# those sets instead: every write-back happens, and each one that would have
+# been skipped is compared first (src/host/regcheck.c prints a mismatch).
+option(HT2_REGS_CHECK "lifted code: check the register write-back masks" OFF)
+if(HT2_REGS_CHECK)
+  target_compile_definitions(ht2_gen PRIVATE RECOMP_REGS_CHECK)
+endif()
 set_target_properties(ht2_gen PROPERTIES UNITY_BUILD OFF)
 
 # Hand-written fronts for lifted functions (config/hooks.txt): they work on
@@ -144,7 +204,7 @@ target_compile_options(ht2_gfx PRIVATE -O2 -Wno-cast-function-type -fno-strict-a
 add_executable(ht2
   src/host/main.c
   src/host/profiler.c
-  src/host/counters.c
+  src/host/counters.c src/host/regcheck.c
   src/shims/misc.c
   src/shims/com_bridge.c
   src/shims/ddraw7.c

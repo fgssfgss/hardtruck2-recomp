@@ -60,6 +60,10 @@ void render_clear_and_swap(float r, float g, float b);
    fullscreen quad stretched to the window's current size, and swaps.
    row_stride_px is the buffer's row stride in pixels (may exceed width if
    the caller didn't tightly pack it). No-op if no window exists yet. */
+/* The next present is a game frame (a Flip): LONGROAD2_FPS_LIMIT paces it.
+   Presents from Blts to the primary surface (loading screens, some menus)
+   are not paced, so a capped frame rate does not stretch a level load. */
+void render_pace_next_present(void);
 void render_present_rgba(const uint8_t *rgba, int width, int height, int row_stride_px);
 
 /* Same job as render_present_rgba, but for an 8-bit palette-indexed CPU
@@ -148,6 +152,13 @@ void gl_target_upload_rgba(gl_target_t *t, const uint8_t *rgba, int w, int h);
    texture. Returns 1 otherwise (freshly created, or already correct
    size/format -- a no-op in the latter case, like gl_target_ensure). */
 int gl_target_ensure_native565(gl_target_t *t, int w, int h);
+/* hardtruck2-recomp: the same for either 16-bit kind (t->native565 holds
+   it): GL_TARGET_NATIVE_565, or GL_TARGET_NATIVE_4444, which takes D3D
+   A4R4G4B4 pixels (gl_target_upload_native565 rotates them into GL's
+   R4G4B4A4 order). */
+#define GL_TARGET_NATIVE_565  1
+#define GL_TARGET_NATIVE_4444 2
+int gl_target_ensure_native16(gl_target_t *t, int w, int h, int kind);
 
 /* Uploads a tightly packed top-down RGB565 CPU buffer directly into a
    target already gl_target_ensure_native565()'d -- zero CPU-side

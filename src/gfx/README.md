@@ -67,6 +67,56 @@ pointer and a host pointer does not fit in a DWORD.
   GPU. It is recorded into the command buffer now, like an in-scene
   `Clear(ZBUFFER)`, and replays before the scene's draws.
 
+- `LONGROAD2_FPS_LIMIT` (`render.c` `frame_pace_*`, `ddraw.c` Flip). The
+  pacer slept a whole period (`1000/fps` in whole milliseconds) from before
+  the previous swap, and the vsync swap after it then waited for whichever
+  vblank came next, so 30 fps on a 60 Hz panel came out as 33 and 50 ms
+  frames. With vsync it now counts from the swap's return and wakes half a
+  refresh before the vblank it wants. A swap that returns early (vsync
+  reported and ignored) sleeps the rest. Without vsync it uses a fixed-rate
+  deadline. Only Flips are paced (`render_pace_next_present`): a loading
+  screen's Blts to the primary surface are not, so a cap does not stretch a
+  level load. The port sets 30 (`port/Hard Truck 2.sh`).
+
+- **The game thread and the GL thread took turns** (2026-12-20, `gl_thread.c/.h`,
+  `render.c`, `d3d7.c`, `d3d7_cmdbuf.c`, `d3d7_internal.h`, `d3d7.h`,
+  `ddraw.c`). On the RK3326 a race frame was 103 ms: 57 ms of game-thread
+  CPU and 40 ms blocked in `gl_thread_call`. The single job slot let at most
+  one job be in flight, so the first synchronous call after EndScene (a HUD
+  Blt, a Clear, BeginScene's bind) waited for the whole scene to replay,
+  and the present then waited for the swap. Now:
+  - the GL thread runs a FIFO of jobs (`gl_thread_post`,
+    `gl_thread_post_copy` with the arguments inside the job,
+    `gl_thread_wait_seq`). A call is a post plus a wait for its own job;
+  - the command buffer is a ring of 12 slots, not 2 (Hard Truck 2 flushes
+    four times a frame), and each slot remembers the job replaying it;
+    recording into the slot waits for that job. A present waits for the
+    previous present, which keeps the game thread about a frame ahead;
+  - the pacer's "pace this present" flag travels in the present's job
+    (set on the game thread by Flip, read on the GL thread);
+  - `gl_target_ensure` and `gl_target_ensure_native565` answer on the game
+    thread when nothing needs creating. Blits and rect clears whose
+    preconditions hold there are queued and return 1. Uploads are queued
+    with a copy of the pixels. The present is queued;
+  - the game thread prepares a draw's render target and textures (FBO, CPU
+    pixels uploaded) and marks the target GPU-dirty when it records the
+    draw (`d3d7_prepare_targets`, ddraw's `prepare_render_target` and
+    `prepare_texture` hooks). The replay only binds and samples, and leaves
+    `sync_state` and the guest buffers alone. That removes Flip's two
+    drains, and the game thread no longer races the replay on those fields;
+  - Flip swaps the surfaces' GL halves with a queued job, in order after
+    the frame's replay;
+  - a `Clear` outside a scene is a one-command scene, queued.
+    `BeginScene` only prepares its target;
+  - the surface reference count is atomic: the replay drops its command
+    references on the GL thread.
+
+  The trace has `gl_wait=` (time the game thread was blocked on the GL
+  thread: calls, slot waits, the present wait, a full queue), `gl_thread=`
+  (its busy time, and inside it swap and pacer sleep) and `calls=` (what
+  the remaining synchronous calls ran, as addresses), and `LONGROAD2_PERF_TRACE_NO_FINISH=1` skips the trace's
+  own per-frame `glFinish` and its trip to the GL thread.
+
 Diagnostics added for this, all off by default: `HT2_PRESENT_TRACE=1` (each
 present: path, brightness, bound texture and its level-0 size/format; GL
 object create/attach/destroy as `[gl]` lines) and `HT2_PRESENT_RESET=1`

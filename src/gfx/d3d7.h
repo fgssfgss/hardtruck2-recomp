@@ -291,6 +291,12 @@ uint32_t d3d7_device_validate_device(void *device, uint32_t *out_passes);
  * d3d7.c), just for a project-private, non-COM interface.
  */
 typedef struct {
+    /* hardtruck2-recomp: called on the game thread when a draw or clear is
+       recorded, before the replay that uses the surface is queued: create
+       its GL objects and upload what the CPU drew. The replay (GL thread)
+       then only binds and samples, and never touches surface state. */
+    void (*prepare_render_target)(void *surface);
+    void (*prepare_texture)(void *surface);
     /* Ensures the surface (an IDirectDrawSurface7*, opaque here) has a
        GL framebuffer sized to match it, binds it as the current render
        target, and reports its pixel dimensions. Returns nonzero on

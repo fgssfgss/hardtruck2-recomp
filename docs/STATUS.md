@@ -90,19 +90,105 @@ HeapAlloc/Free, 0.7M each TlsGetValue/Get/SetLastError: the MSVC CRT's locks
 and per-thread data) and 3.3M timeGetTime calls. Those are a time-boxed work
 queue (FUN_0060c660: items for 2 ms, then until the tick), real work.
 
+**2026-12-20** (pcrecomp 4dee329 plus the working tree's changes). The
+collision-query cull (`src/hooks/collide.c`) had halved the game code before
+this.
+
+- *What to measure.* The laptop's "35% CPU at 60 fps" is about twice the
+  work: the same frame costs 5.8 ms of main-thread time capped and 2.9 ms
+  uncapped (low clocks and cold caches between frames). Count user-space
+  instructions instead (`perf stat -e instructions:u`, allowed on a child
+  process here), on a race that does not move: Enter three times from the
+  menu, no throttle. Two runs agree within 0.1%. A driven race is not
+  repeatable (the input is timed in wall-clock ms, the physics uses real dt).
+- *Where it goes* (parked, main thread, `perf record --call-graph fp
+  --user-callchains` on `-DHT2_FRAME_POINTERS=ON`): the scene render walk
+  (`5DDAD0`) ~52%, truck physics (`4D0FA0`) ~20% (collision ~9% of it), HUD
+  ~6%. While driving, a visitor that walks the whole scene for nodes named
+  `sharp*` near the truck (`5F1190` with callback `56EB20`, ~4,500 visits a
+  frame) adds ~10%.
+- *Lifter overhead.* In the 78 hottest functions ~43% of the instructions are
+  the call protocol: guest registers to and from their globals 16%, host
+  spills 9%, prologues 8%, flags 3%, `g_cur_func` and the icall ring 3%, the
+  x87 window check 3%.
+
+| change | M instructions / frame (x86-64, all threads) |
+|---|---|
+| start | 45.9 |
+| write back only the registers a function assigns (`RECOMP_REGS_W`, `run_lift.py regs_written`) | 43.85 |
+| hand flags back only from functions that set one (`RECOMP_FLAGS_W`); no `recomp_lookup_manual` call before every indirect call | 42.89 |
+| no icall trace ring (`HT2_ICALL_TRACE=OFF`, the aarch64 default) | 42.40 |
+
+`-DHT2_REGS_CHECK=ON` builds the check: every write-back happens and each
+skipped one is compared first. A driven race reported nothing. No gain:
+`-O2` on x86, non-volatile guest memory (-0.6%), keeping ebx/esi/edi/ebp
+across calls (-1.7%, and the CRT's atan helper at 0x625ABC changes ebx for
+its caller).
+
+*The in-order build.* GCC's `-O1` schedules nothing. An out-of-order x86
+does not care, but an A35 issues in program order and stalls on every load
+used straight away. On llvm-mca's A35 model the lifted dot product
+(`4E1080`) takes 200 cycles at `-O1` and 116 at `-O2 -mcpu=cortex-a35`, the
+matrix multiply (`5AB130`) 1069 and 617. aarch64 PIE reaches every global
+through the GOT: `-fno-pie` removes 16% of the instructions of `5F1190`. The
+aarch64 build has `-O2 -mcpu=cortex-a35`, no PIE and no icall ring now
+(CMakeLists.txt, `docker/build_aarch64.sh`). Checked and fine: `fldcw` is a
+variable, not the FPU control register; `floor`/`ceil`/`nearbyint` are
+inline `frint*`; the 8 lock-prefixed sites are in cold CRT code.
+
+Not done: x87 as `float`. The A35's double divide and square root are slow
+(a normalise: 137 cycles in double, 94 in float). On Windows the game ran at
+24-bit precision when windowed (its `SetCooperativeLevel` has no
+FPUPRESERVE then, so D3D7 sets single precision) and 53-bit in fullscreen
+(0x1053 has it), so either precision works for it. It would be a large lift32
+change.
+
+The port caps at 30 fps (`LONGROAD2_FPS_LIMIT=30` in the launcher). Per-frame
+work is unchanged, so the work per second halves (2.45 to 1.19 G
+instructions/s here). The pacer wakes half a refresh before every second
+vblank, holds 33.3 ms (p95 34.3 ms), and paces only Flips, so loading
+screens are not slowed.
+
+**On the RK3326** (2026-12-20, AmberELEC, a driven race of a minute or
+more, `LONGROAD2_PERF_TRACE=1 LONGROAD2_PERF_TRACE_NO_FINISH=1`, medians
+over all race frames; every run is a different drive, so ±10%):
+
+| build | frame | game thread CPU | blocked on the GL thread |
+|---|---|---|---|
+| A35 build (`-O2`, no PIE), 30 fps cap | 103 ms | 57 ms | 40 ms |
+| GL thread a FIFO, HUD/clears/present queued, targets prepared at record time (src/gfx/README.md) | 89 ms | 63 ms | 22 ms |
+| command buffer a ring of 12 slots | 77 ms | 72 ms | 0 |
+| guest threads in parallel (`HT2_PARALLEL`), ARGB4444 textures uploaded as RGBA4444 | **65 ms** | 62 ms | 2.4 ms |
+
+That last is ~15 fps (p10 52 ms). In the third row the game thread spent
+11% of its time handing win32hle's lock to the game's second thread and
+back, and 7% converting streamed ARGB4444 textures to RGBA8. Both are gone
+in the fourth. The GL thread is busy 51 ms a frame (22 ms of it in swap),
+so the game thread is the limit, and lifted game code is most of it
+(`sub_005AB130`, `005DB5C0`, `005B4670` on top, as on the desktop).
+
+`HT2_PARALLEL` is pcrecomp's `RECOMP_PARALLEL` (uncommitted work in its
+tree): registers thread-local, the lock only around win32hle's own state.
+With GCC's default TLS model for extern variables in non-PIC code (through
+the GOT) it cost +11% instructions; `-ftls-model=local-exec` brings that
+to +1.5% (39.4 vs 38.8 M instructions per parked frame, x86-64).
+
+Loading: the 800x600 8-bit loading screen is converted to RGBA and uploaded
+~12,000 times per level load (`surface7_upload_to_gl`), the likely bulk of
+the device's load time.
+
 Next, in order:
 
-1. Numbers from the device: `LONGROAD2_PERF_TRACE=1` in the launcher, a race
-   in `log.txt`. Only that says whether the A35 is short of CPU (the
-   `unaccounted` column) or the Mali of fill rate (`total`, `present`).
-2. x87 in locals: the stack is still memory (`g_stp`, reloaded after every
+1. Lifted game code: the scene walk and the "sharp" visitor (above), and x87.
+2. The loading screen's uploads (above).
+3. x87 in locals: the stack is still memory (`g_stp`, reloaded after every
    guest store). The lifter knows the stack depth inside a block, so it can
    keep st(0..n) in C locals there and spill at calls and block ends. It is
    most of what is left in the samples (18%). A lift32 change, with difftest.
-3. If the GPU is the limit: draw the 3D at the screen's size (640x480 is 2.6x
+4. If the GPU is the limit: draw the 3D at the screen's size (640x480 is 2.6x
    fewer pixels than 1024x768), in the renderer or through the game's own
    resolution setting.
-4. Cheap imports: the CRT's critical sections and TlsGetValue are a few
+5. Cheap imports: the CRT's critical sections and TlsGetValue are a few
    instructions each but go through ICALL, the lookup, shim_entry and the
    name bookkeeping. Calls through the IAT could bind straight to the shim.
 
