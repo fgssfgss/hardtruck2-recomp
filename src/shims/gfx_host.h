@@ -5,9 +5,13 @@
  */
 #ifndef HT2_GFX_HOST_H
 #define HT2_GFX_HOST_H
+#include <stdint.h>
 
 /* Open the window at w x h (0 x 0: 640x480) if it is not open yet, and make
  * w x h the display mode the guest's mouse coordinates are in. */
 void gfx_host_open(int w, int h);
+
+/* A mouse message for the game, at display-mode pixels x, y (pad.c too). */
+void gfx_host_mouse(uint32_t message, int x, int y);
 
 #endif

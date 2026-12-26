@@ -15,6 +15,7 @@
 #include <string.h>
 #include "win32hle.h"
 #include "gfx_host.h"
+#include "pad.h"
 #include "../gfx/render.h"
 #include "../gfx/platform.h"
 #include "../gfx/kernel32.h"
@@ -30,6 +31,26 @@
 #define WM_MBUTTONUP   0x0208u
 
 static int g_mode_w = 640, g_mode_h = 480;
+
+/* Mouse input for the game. win32hle sends it to the visible window under
+ * the point, and finds none: king.exe sets its main window's style with
+ * SetWindowLong to WS_POPUP alone, and win32hle takes that literally (not
+ * visible). Every move and click was lost, a real mouse's, the pad's and
+ * HT2_INPUT's alike. Then the main window gets it, at the same place (it
+ * covers the screen from 0,0), as a fullscreen game's window does. */
+static uint32_t g_buttons;   /* MK_LBUTTON 1, MK_RBUTTON 2, MK_MBUTTON 0x10 */
+void gfx_host_mouse(uint32_t message, int x, int y) {
+    switch (message) {
+    case WM_LBUTTONDOWN: g_buttons |= 1u; break;    case WM_LBUTTONUP: g_buttons &= ~1u; break;
+    case WM_RBUTTONDOWN: g_buttons |= 2u; break;    case WM_RBUTTONUP: g_buttons &= ~2u; break;
+    case WM_MBUTTONDOWN: g_buttons |= 0x10u; break; case WM_MBUTTONUP: g_buttons &= ~0x10u; break;
+    }
+    int cx, cy;
+    uint32_t h = hle_window_at(x, y, &cx, &cy);
+    hle_input_mouse(message, x, y);      /* the cursor, the button state, and the message if h */
+    if (!h && (h = hle_first_hwnd()) != 0)
+        hle_post_message(h, message, g_buttons, ((uint32_t)(y & 0xFFFF) << 16) | (uint32_t)(x & 0xFFFF));
+}
 
 
 /* Window pixels -> display-mode pixels: render.c stretches the picture over
@@ -50,7 +71,9 @@ static void to_game(int x, int y, int *gx, int *gy) {
  *     HT2_INPUT="3000:click:90,395;9000:key:13;12000:move:400,300"
  * click = move there, left button down and up; key = a virtual key's down
  * and up (13 = VK_RETURN, 27 = VK_ESCAPE); down / up = only one of them, to
- * hold a key (38 = VK_UP drives the truck); quit:0 = close the window.
+ * hold a key (38 = VK_UP drives the truck); pad:B,1 / pad:B,0 = gamepad
+ * button B (SDL's numbering) down / up, through pad.c's bindings; quit:0 =
+ * close the window.
  * Each step runs once, in order. */
 static struct { uint32_t at; char what; int a, b; } g_script[64];
 static int g_script_n, g_script_next;
@@ -75,12 +98,14 @@ static void script_step(void) {
     while (g_script_next < g_script_n && now >= g_script[g_script_next].at) {
         int a = g_script[g_script_next].a, b = g_script[g_script_next].b;
         switch (g_script[g_script_next].what) {
-        case 'c': hle_input_mouse(WM_MOUSEMOVE, a, b); hle_input_mouse(WM_LBUTTONDOWN, a, b);
-                  hle_input_mouse(WM_LBUTTONUP, a, b); break;
-        case 'm': hle_input_mouse(WM_MOUSEMOVE, a, b); break;
+        case 'c': gfx_host_mouse(WM_MOUSEMOVE, a, b); gfx_host_mouse(WM_LBUTTONDOWN, a, b);
+                  gfx_host_mouse(WM_LBUTTONUP, a, b); break;
+        case 'm': gfx_host_mouse(WM_MOUSEMOVE, a, b); break;
         case 'k': hle_input_key(1, (uint32_t)a, 0); hle_input_key(0, (uint32_t)a, 0); break;
         case 'd': hle_input_key(1, (uint32_t)a, 0); break;
         case 'u': hle_input_key(0, (uint32_t)a, 0); break;
+        case 'p': pad_script(a, b); break;
+        case 'a': pad_script_axis(a, b); break;
         case 'q': { SDL_Event q = { .type = SDL_QUIT }; SDL_PushEvent(&q); break; }
         }
         fprintf(stderr, "[gfx] HT2_INPUT step %d at %u ms\n", g_script_next, now);
@@ -106,7 +131,8 @@ static void pump(void) {
         case SDL_MOUSEMOTION: {
             int gx, gy;
             to_game(e.motion.x, e.motion.y, &gx, &gy);
-            hle_input_mouse(WM_MOUSEMOVE, gx, gy);
+            gfx_host_mouse(WM_MOUSEMOVE, gx, gy);
+            pad_pointer(gx, gy);
             break;
         }
         case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: {
@@ -115,12 +141,13 @@ static void pump(void) {
             uint32_t m = e.button.button == SDL_BUTTON_RIGHT ? (down ? WM_RBUTTONDOWN : WM_RBUTTONUP)
                        : e.button.button == SDL_BUTTON_MIDDLE ? (down ? WM_MBUTTONDOWN : WM_MBUTTONUP)
                        : (down ? WM_LBUTTONDOWN : WM_LBUTTONUP);
-            hle_input_mouse(m, gx, gy);
+            gfx_host_mouse(m, gx, gy);
             break;
         }
-        default: break;
+        default: pad_event(&e); break;
         }
     }
+    pad_tick(g_mode_w, g_mode_h);
 }
 
 void gfx_host_open(int w, int h) {
@@ -138,6 +165,7 @@ void gfx_host_open(int w, int h) {
     SDL_ShowCursor(SDL_DISABLE);         /* the game draws its own */
     g_t0 = SDL_GetTicks();
     script_load();
+    pad_init();
 
     hle_set_pump_hook(pump);
 }

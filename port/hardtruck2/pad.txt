@@ -1,0 +1,54 @@
+# Hard Truck 2: the gamepad as keyboard and mouse (read by ht2 at start).
+#
+#   button = key [key key]     up to three keys, mouse_left, mouse_right or quit
+#   back+button = key          the same while Select is held (Select alone = its own key, on release)
+#   left_x = left right        a stick axis: its negative and positive side
+#   right_stick = mouse        a stick that moves the pointer
+#
+# Buttons, in SDL's names: a b x y l1 r1 l2 r2 l3 r3 start back guide
+# up down left right (the d-pad). HT2_PAD_TRACE=1 in the launcher prints
+# each press by name into log.txt, to find out which is which on a device.
+# Keys: a-z 0-9 f1-f12 up down left right esc enter space tab home end
+# pageup pagedown insert delete shift ctrl alt kp_plus kp_minus kp_0-kp_9.
+# "none" unbinds. This file replaces the built-in layout as a whole.
+# A stick the device's SDL mapping leaves out is read from the joystick's
+# spare raw axes (log.txt says which).
+
+left_x = left right        # steer
+right_stick = mouse
+mouse_speed = 500          # pointer pixels a second at full tilt
+deadzone = 8000
+
+a = mouse_left
+b = up                     # accelerate
+y = down                   # brake
+x = space                  # start engine
+l1 = z                     # gear down
+r1 = a                     # gear up
+l2 = tab                   # map
+r2 = b                     # parking brake
+l3 = l                     # headlights
+r3 = w                     # wipers (where the mapping has an R3)
+up = up                    # the d-pad is the arrow keys (menus; accelerate,
+down = down                #   brake and steer in a race too)
+left = left
+right = right
+start = enter
+back = esc                 # on the road menu
+guide = w                  # R3 on the RGB20S: its mapping calls that button guide
+
+back+y = kp_plus           # load cargo, hire a driver
+back+b = kp_minus          # unload cargo
+back+x = v                 # inside / outside view
+back+a = t                 # hook / drop trailer
+back+l1 = h                # horn
+back+r1 = p                # pager
+back+l3 = x                # reverse gear
+back+r3 = s                # first gear
+back+up = home             # zoom in
+back+down = end            # zoom out
+back+left = delete         # look left
+back+right = pagedown      # look right
+back+l2 = f3               # player info
+back+r2 = f2               # rating
+back+start = quit

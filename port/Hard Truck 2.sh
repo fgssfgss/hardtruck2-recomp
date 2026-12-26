@@ -55,9 +55,15 @@ export LONGROAD2_FPS_LIMIT="${LONGROAD2_FPS_LIMIT:-30}"
 
 chmod +x "$GAMEDIR/ht2.${DEVICE_ARCH}" 2>/dev/null
 
-# No gamepad support in the game yet: gptokeyb turns the pad into the keyboard
-# and mouse it expects (hardtruck2.gptk).
-$GPTOKEYB "ht2.${DEVICE_ARCH}" -c "$GAMEDIR/hardtruck2.gptk" &
+# The game reads only a keyboard and a mouse. ht2 turns the pad into them
+# itself, as pad.txt says (Select+Start quits). HT2_PAD=0 hands that to
+# gptokeyb and hardtruck2.gptk instead (no numpad keys, no Select layer).
+# export HT2_PAD_TRACE=1 names every button press in log.txt.
+export HT2_PAD_CONFIG="$GAMEDIR/pad.txt"
+if [ "${HT2_PAD:-1}" = 0 ]; then
+  export HT2_PAD=0
+  $GPTOKEYB "ht2.${DEVICE_ARCH}" -c "$GAMEDIR/hardtruck2.gptk" &
+fi
 [ "$(type -t pm_platform_helper)" = function ] && pm_platform_helper "$GAMEDIR/ht2.${DEVICE_ARCH}"
 
 ./ht2.${DEVICE_ARCH} --game "$GAMEDIR/gamedata"

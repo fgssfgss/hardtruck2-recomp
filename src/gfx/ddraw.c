@@ -944,6 +944,7 @@ struct surface7 {
                           flagged as "a contradiction". A tri-state enum
                           makes that invalid combination unrepresentable
                           instead of just manually avoided. */
+    struct surface7 *released_next; /* hardtruck2-recomp: g_released (surface7_Release) */
 };
 
 /* Defined below (needs pack_rgba/surface7_write_raw); forward-declared
@@ -1047,20 +1048,57 @@ static uint32_t WINAPI surface7_AddRef(void *self)
 {
     return __atomic_add_fetch(&((surface7_t *)self)->refcount, 1, __ATOMIC_ACQ_REL);
 }
+static uint32_t WINAPI surface7_Release(void *self);
+static void surface7_destroy(surface7_t *s)
+{
+    if (s->palette != NULL) palette7_Release(s->palette);
+    for (int i = 0; i < DDRAW_MAX_ATTACHED; i++) {
+        if (s->attached[i] != NULL) surface7_Release(s->attached[i]);
+    }
+    gl_target_destroy(&s->gl);
+    if (!s->buffer_is_external) gfx_guest_free(s->buffer);
+    gfx_native_freed(s);
+    free(s);
+}
+
+/* hardtruck2-recomp: surfaces whose last reference went on the GL thread
+   (a replayed command's, after the game had released the surface itself),
+   destroyed later by a game thread: ddraw_reap_released, from the calls a
+   frame always makes. Destroying one frees guest heap memory, releases its
+   palette and attached surfaces, and drops its proxies from the COM
+   bridge's table (gfx_native_freed): win32hle's and the bridge's state,
+   which only a thread inside a shim (holding win32hle's lock) may touch.
+   The GL thread holds no such lock: done there, it raced the game threads'
+   CreateSurface and Release at a mode change, and NFS5 lost the bridge's
+   table on the RK3326 loading a race. A lock-free stack: the GL thread
+   pushes, a game thread takes the whole list at once. */
+static _Atomic(surface7_t *) g_released;
+
+static void ddraw_reap_released(void)
+{
+    if (atomic_load_explicit(&g_released, memory_order_relaxed) == NULL || gl_thread_is_self()) return;
+    surface7_t *s = atomic_exchange_explicit(&g_released, NULL, memory_order_acquire);
+    while (s != NULL) {
+        surface7_t *next = s->released_next;
+        surface7_destroy(s);
+        s = next;
+    }
+}
+
 static uint32_t WINAPI surface7_Release(void *self)
 {
     surface7_t *s = (surface7_t *)self;
     uint32_t rc = __atomic_sub_fetch(&s->refcount, 1, __ATOMIC_ACQ_REL);
     if (rc == 0) {
-        if (s->palette != NULL) palette7_Release(s->palette);
-        for (int i = 0; i < DDRAW_MAX_ATTACHED; i++) {
-            if (s->attached[i] != NULL) surface7_Release(s->attached[i]);
+        if (gl_thread_is_self()) {
+            s->released_next = atomic_load_explicit(&g_released, memory_order_relaxed);
+            while (!atomic_compare_exchange_weak_explicit(&g_released, &s->released_next, s,
+                                                          memory_order_release, memory_order_relaxed)) {}
+        } else {
+            surface7_destroy(s);
         }
-        gl_target_destroy(&s->gl);
-        if (!s->buffer_is_external) gfx_guest_free(s->buffer);
-        gfx_native_freed(s);
-        free(s);
     }
+    ddraw_reap_released();
     return rc;
 }
 
@@ -1127,6 +1165,7 @@ static uint32_t WINAPI surface7_ReleaseDC(void *self, void *hdc)
 
 static uint32_t WINAPI surface7_Lock(void *self, ddraw_rect_t *rect, ddsurfacedesc2_t *out_desc, uint32_t flags, void *event)
 {
+    ddraw_reap_released();
     (void)rect; (void)event;
     surface7_t *s = (surface7_t *)self;
     /* A real full-session gameplay trace (see
@@ -2227,6 +2266,7 @@ void ddraw_force_gpu_ahead_size_mismatch_for_test(void *surface, uint32_t fake_w
 
 static uint32_t WINAPI surface7_Blt(void *self, ddraw_rect_t *dst_rect, surface7_t *src, ddraw_rect_t *src_rect, uint32_t flags, void *fx_)
 {
+    ddraw_reap_released();
     surface7_t *d = (surface7_t *)self;
     ddbltfx_t *fx = (ddbltfx_t *)fx_;
     /* Neither d nor src is synced here -- see the surface7_sync_from_gpu
@@ -2631,6 +2671,7 @@ static void ddraw_gl_swap_targets(surface7_t *a, surface7_t *b)
 
 static uint32_t WINAPI surface7_Flip(void *self, surface7_t *target, uint32_t flags)
 {
+    ddraw_reap_released();
     (void)flags;
     surface7_t *front = (surface7_t *)self;
     surface7_t *back = target;
@@ -3826,6 +3867,7 @@ static uint32_t WINAPI ddraw7_Initialize(void *self, guid_t *guid) { (void)self;
 
 static uint32_t WINAPI ddraw7_CreateSurface(void *self, ddsurfacedesc2_t *desc, surface7_t **out_surface, void *outer)
 {
+    ddraw_reap_released();
     (void)outer;
     if (desc == NULL || out_surface == NULL) return DDERR_INVALIDPARAMS;
     ddraw7_t *dd = (ddraw7_t *)self;

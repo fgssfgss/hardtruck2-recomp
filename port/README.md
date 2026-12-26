@@ -17,7 +17,8 @@ ports/
   hardtruck2/
     ht2.aarch64               the recompiled game (glibc >= 2.31; SDL2 and GLES are the device's)
     libs.aarch64/             libmpg123 and SDL2_ttf (not on every CFW) and their licenses
-    hardtruck2.gptk           pad -> keyboard and mouse (README.md has the table)
+    pad.txt                   pad -> keyboard and mouse, read by ht2 (src/shims/pad.c; README.md has the table)
+    hardtruck2.gptk           the same through gptokeyb, only with HT2_PAD=0
     port.json gameinfo.xml README.md screenshot.png    PortMaster's metadata
     gamedata/                 the player's own GOG install: king.exe, COMMON, ENV, MUSIC, ...
     log.txt                   the last run's output
@@ -35,11 +36,12 @@ itself at `C:\gamedata\king.exe`, and writes its settings and logs
   user space 39 bits (512 GB) only. The 4 GB is reserved with
   `MAP_NORESERVE`, not committed, so it does not count against a 1 GB
   device's memory.
-- **gptokeyb**, until the game gets a real DirectInput gamepad. The menus
-  are mouse-driven, so the right stick moves the pointer and A clicks. The
-  left stick is the arrow keys (steer, accelerate, brake), the d-pad the
-  camera. A stick direction can only be one thing in gptokeyb, so the
-  camera could not share the right stick with the pointer.
+- **The pad is read by ht2 itself** (`src/shims/pad.c`), not gptokeyb: the
+  game has no joystick code, so the pad becomes keys and a pointer. With
+  gptokeyb's virtual mouse the pointer did not move on the RK3326, it has no
+  names for the numpad keys the game loads cargo with, and a stick direction
+  can be only one thing. pad.c has a Select layer for the rarer keys.
+  `HT2_PAD=0` brings gptokeyb back.
 - **Bundled libraries**: only what a CFW may lack. SDL2 must be the device's,
   since it is the one built for its KMSDRM and GPU.
 - **Old and new PortMaster.** The launcher falls back for what AmberELEC's

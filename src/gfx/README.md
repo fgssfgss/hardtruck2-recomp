@@ -143,6 +143,30 @@ even when the driver gives back 3.x, so every fallback above is exercised on
 a desktop.
 
 **Include paths**: `../ddraw/ddraw_types.h` → `ddraw_types.h`.
+- **A surface's last Release could run on the GL thread** (2026-12-20,
+  `ddraw.c` `surface7_Release`, `ddraw_reap_released`). A recorded D3D
+  command holds a reference to its render target and textures, and the
+  replay drops it on the GL thread. When the game had already released the
+  surface (a mode change, a level load), that was the last reference, and
+  the surface was destroyed there: guest heap freed, palette and attached
+  surfaces released, proxies dropped from the COM bridge's table, all
+  without win32hle's lock and against game threads doing the same. NFS5
+  lost the bridge's table loading a race on the RK3326 (thousands of
+  "[com] ... is not an IDirectDrawSurface7", then a segfault or a heap
+  abort). Now the GL thread only pushes such a surface on a lock-free list,
+  and the next Release, Lock, Blt, Flip or CreateSurface on a game thread
+  destroys it.
+- **Setting a state to the value it has is no change** (2026-12-26,
+  `d3d7.c` SetRenderState, SetTextureStageState, SetTransform). Each set
+  bumped `state_generation`, and draws of different generations never
+  merge. The Tab map re-sets the same states before each of its ~4,200 road
+  segments: 4,870 GL draws a frame with the map open, 460 now (laptop,
+  parked race: game thread 9.1 → 7.2 ms, GL thread 7.2 → 2.9 ms). That made
+  a latent bug reachable: the uniform cache (`d3d_draw_prepare`) did not
+  know the program, and the bound texture can switch the program without a
+  new generation, so the map's lines were drawn with another program's
+  stale matrices (invisible). The cache key has the program now.
+  TEXTUREMAPBLEND is still applied on every set (it rewrites stage 0).
 
 ## Not used by king.exe
 

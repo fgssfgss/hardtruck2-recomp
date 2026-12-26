@@ -2075,6 +2075,10 @@ typedef struct {
        SetRenderState call (a real, common pattern -- HUD draws
        interleaved with world draws). */
     int is_rhw;
+    /* Uniforms belong to a program: the bound texture picks the variant
+       (shader_key_t's stages) without touching state_generation, so two
+       draws of one generation can still run different programs. */
+    GLuint prog;
     void *render_target;
     int rt_w, rt_h; /* vp_px's viewport-fallback below reads *out_rt_w/h when the game hasn't set an explicit viewport -- must be part of the cache key, not just render_target identity */
 } draw_uniform_cache_t;
@@ -2123,6 +2127,7 @@ static int d3d_draw_prepare(d3d_device7_t *dev, int is_rhw, int *out_rt_w, int *
         g_draw_uniform_cache.cached_device != dev ||
         g_draw_uniform_cache.state_generation != dev->state_generation ||
         g_draw_uniform_cache.is_rhw != is_rhw ||
+        g_draw_uniform_cache.prog != g_prog ||
         g_draw_uniform_cache.render_target != dev->render_target ||
         g_draw_uniform_cache.rt_w != *out_rt_w || g_draw_uniform_cache.rt_h != *out_rt_h;
 
@@ -2147,6 +2152,7 @@ static int d3d_draw_prepare(d3d_device7_t *dev, int is_rhw, int *out_rt_w, int *
         g_draw_uniform_cache.cached_device = dev;
         g_draw_uniform_cache.state_generation = dev->state_generation;
         g_draw_uniform_cache.is_rhw = is_rhw;
+        g_draw_uniform_cache.prog = g_prog;
         g_draw_uniform_cache.render_target = dev->render_target;
         g_draw_uniform_cache.rt_w = *out_rt_w;
         g_draw_uniform_cache.rt_h = *out_rt_h;
@@ -2837,6 +2843,10 @@ static uint32_t WINAPI d3d_device7_SetTransform_impl(void *self, uint32_t state,
 {
     d3d_device7_t *dev = (d3d_device7_t *)self;
     if (state >= MAX_TRANSFORMS || matrix == NULL) return DDERR_INVALIDPARAMS;
+    /* Setting the matrix already there changes nothing: keeping the
+       generation lets the draws around it merge (the Tab map re-sets
+       the same state before each of its ~4,000 segments). */
+    if (memcmp(&dev->state.transforms[state], matrix, sizeof(*matrix)) == 0) return DD_OK;
     dev->state.transforms[state] = *matrix;
     dev->state_generation++;
     const char *label = transform_state_label(state);
@@ -3252,6 +3262,10 @@ static uint32_t WINAPI d3d_device7_SetRenderState_impl(void *self, uint32_t stat
                     label, self, dev->state.render_state[state], value);
         }
     }
+    /* No change: keep the generation (see SetTransform). TEXTUREMAPBLEND
+       is applied again anyway: it rewrites stage 0's states, which the
+       game may have changed since. */
+    if (dev->state.render_state[state] == value && state != D3DRENDERSTATE_TEXTUREMAPBLEND) return DD_OK;
     dev->state.render_state[state] = value;
     dev->state_generation++;
     if (state == D3DRENDERSTATE_TEXTUREMAPBLEND) {
@@ -3313,6 +3327,7 @@ static uint32_t WINAPI d3d_device7_SetTextureStageState_impl(void *self, uint32_
                     label, self, stage, dev->state.tss_state[stage][state], value);
         }
     }
+    if (dev->state.tss_state[stage][state] == value) return DD_OK;   /* no change: keep the generation */
     dev->state.tss_state[stage][state] = value;
     dev->state_generation++;
     return DD_OK;

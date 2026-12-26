@@ -210,6 +210,7 @@ add_executable(ht2
   src/shims/ddraw7.c
   src/shims/d3d7.c
   src/shims/gfx_host.c
+  src/shims/pad.c
   src/shims/dinput.c
   src/shims/dplay.c
   src/shims/quartz.c

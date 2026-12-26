@@ -9,30 +9,30 @@ no box64.
 The game itself is not included. Copy your own install, the GOG release, into
 `ports/hardtruck2/gamedata/` so that `king.exe` is in that folder.
 
-Not there yet: the intro videos, and native gamepad support (the pad is
-mapped to the keyboard and mouse below).
+Not there yet: the intro videos.
 
 ## Controls
 
-| Button | Action |
-|--|--|
-| Left stick up / down | Accelerate / brake |
-| Left stick left / right | Steer |
-| Right stick | Mouse (menus) |
-| A | Left click |
-| B | Parking brake |
-| X | Start engine |
-| Y | Inside / outside view |
-| L1 / R1 | Gear down / up |
-| L2 | Map |
-| R2 | Horn |
-| L3 / R3 | Headlights / wipers |
-| D-pad left / right | Look left / right |
-| D-pad up / down | Zoom in / out |
-| Start | Enter |
-| Select | Esc (menu) |
+The game knows only a keyboard and a mouse; ht2 maps the pad onto them as
+`pad.txt` says (edit it to change anything). Hold Select for the second column.
 
-The other keyboard keys (from the game's help): S first gear, X reverse, P pager,
-T hook / drop trailer, Num + / Num - load / unload cargo, F1 key mapping,
-F2 rating, F3 player info, F4 company. Edit `hardtruck2.gptk` to put them on
-buttons.
+| Button | Action | With Select held |
+|--|--|--|
+| Left stick left / right | Steer | |
+| Right stick | Mouse pointer (menus) | |
+| A | Left click | Hook / drop trailer |
+| B | Accelerate | Unload cargo (Num -) |
+| Y | Brake | Load cargo, hire driver (Num +) |
+| X | Start engine | Inside / outside view |
+| L1 / R1 | Gear down / up | Horn / pager |
+| L2 | Map | F3 player info |
+| R2 | Parking brake | F2 rating |
+| L3 / R3 | Headlights / wipers | Reverse / first gear |
+| D-pad | Arrow keys (menus, and drive) | Look left / right, zoom in / out |
+| Start | Enter | Quit the game |
+| Select (tap) | Esc (on the road menu) | |
+
+Button names are SDL's (A is the bottom face button on an Xbox layout); if
+yours come out swapped, set `HT2_PAD_TRACE=1` in the launcher and log.txt
+names every press. `HT2_PAD=0` in the launcher falls back to gptokeyb and
+`hardtruck2.gptk`.

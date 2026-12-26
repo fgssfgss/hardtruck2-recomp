@@ -1,3 +1,4 @@
+# Only with HT2_PAD=0 in the launcher: ht2 reads the pad itself (pad.txt).
 back = esc
 start = enter
 guide = esc
@@ -8,19 +9,17 @@ left = delete
 right = pagedown
 
 a = mouse_left
-b = b
+b = up
 x = space
-y = v
+y = down
 
 l1 = z
 r1 = a
 l2 = tab
-r2 = h
+r2 = b
 l3 = l
 r3 = w
 
-left_analog_up = up
-left_analog_down = down
 left_analog_left = left
 left_analog_right = right
 

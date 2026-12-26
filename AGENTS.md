@@ -24,7 +24,8 @@ including aarch64, so no box86 is needed.
   `python ../pcrecomp/tools/audit_repo.py .`.
 - **Never edit `gen/`.** It is regenerated. Fix the lifter (a pcrecomp patch),
   the catalog (`config/seeds.txt`, `config/exclude.txt`), or replace a function
-  (`config/overrides.txt` + a manual implementation).
+  (`config/overrides.txt` + a manual implementation) or put a hand-written
+  front before its lifted body (`config/hooks.txt` + `src/hooks/`).
 - **One exact binary.** Every address in `config/` and every hook is tied to
   king.exe sha256 `4412a5f6…edd86` (`config/hardtruck2.toml`).
   `scripts/run_lift.py check` refuses any other build.
@@ -50,6 +51,7 @@ config/
   seeds.txt          extra function entries      "0xVA  # why"
   overrides.txt      VA -> hand-written replacement (recomp_lookup_manual)
   exclude.txt        VA -> not code (lifted as an abort)
+  hooks.txt          VA -> hand-written front, lifted body kept (src/hooks/)
 scripts/
   recon.sh           phase 0: pe_analyze, imports, RTTI, vtables, Ghidra reference
   ghidra_ref.py      Ghidra export -> work/ghidra_ref.json, ghidra_seeds.json, names.json
@@ -60,6 +62,7 @@ scripts/
   gfx_diff.sh        src/gfx against ../LongRoad2 (what we changed in the renderer)
   ppm2png.py         frame dumps (LONGROAD2_FRAME_DUMP_DIR) to PNG
 src/host/main.c      the executable: maps C: to the install's parent, boots, runs
+src/hooks/           hand-written fronts for lifted functions (collide.c: collision-query cull)
 src/shims/           Win32 imports win32hle does not answer (registered FIRST, so they win)
   ht2_shims.h        the registry for ours
   misc.c             small MFC-flavoured USER32/GDI32/KERNEL32/... gaps
@@ -70,11 +73,12 @@ src/shims/           Win32 imports win32hle does not answer (registered FIRST, s
   dplay.c            CLSID_DirectPlay / DirectPlayLobby that find nothing (not optional!)
   quartz.c           CLSID_FilterGraph: the MP3 music player (libmpg123 -> win32hle host stream)
   gfx_host.c/.h      the SDL/GLES window, SDL input -> win32hle, HT2_INPUT scripts
+  pad.c/.h           the gamepad, read by ht2 itself; bindings from HT2_PAD_CONFIG (pad.txt)
 src/gfx/             LongRoad2's ddraw/d3d7/render/GL-thread, vendored + ported (its README.md)
 docker/
   Dockerfile.aarch64 PortMaster's aarch64 builder image + libmpg123-dev
   build_aarch64.sh   the aarch64 build in it (qemu on x86) -> build-aarch64/
-port/                the PortMaster port: launcher, gptokeyb map, port.json (its README.md)
+port/                the PortMaster port: launcher, pad.txt, gptokeyb map (HT2_PAD=0 only), port.json (its README.md)
 docs/
   STATUS.md          milestones, numbers, what's next
   HOST.md            the runtime design: the COM bridge, window, input
@@ -120,7 +124,7 @@ hangs in `SDL_CreateWindow` (XWayland never maps the window), so use
 
 | env | what |
 |---|---|
-| `HT2_INPUT="12000:click:660,145;16000:click:400,143"` | scripted input, ms after the window opens, display-mode pixels: `click`, `move`, `key:VK`. Those two clicks are Single Player, then New Game: into a race in ~20 s |
+| `HT2_INPUT="8000:move:660,145;9000:key:13;10500:key:13;12000:key:13"` | scripted input, ms after the window opens, display-mode pixels: `click`, `move`, `key:VK` (`down` / `up` hold it), `pad:BTN,1` / `pad:BTN,0`, `axis:N,V`, `quit:0`. Those steps press Enter three times from the menu: into a race, parked at the start |
 | `LONGROAD2_FRAME_DUMP_DIR=dir LONGROAD2_FRAME_DUMP_EVERY=50` | every Nth presented frame as `gl_frame_N.ppm` (`scripts/ppm2png.py`); this is how to see the screen unattended |
 | `HT2_GLES=2` | a GLES 2.0 context, treated as a bare 2.0 driver (no extensions): exercises every fallback |
 | `HT2_TRACE=1` | one line per import and COM method (`[hle] IDirectDrawSurface7::Blt`): slow, and huge |
@@ -166,8 +170,11 @@ Useful while iterating:
 - Headless runs: `SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy` (renders).
   The offscreen surface keeps the first mode's size (640x480): set
   `LONGROAD2_TARGET_RESOLUTION=1024x768` or race frame dumps look broken.
-- Speed: `LONGROAD2_PERF_TRACE=1` prints one line per frame; its
-  `unaccounted` is the game's own (lifted) code, `total` the renderer.
+- Speed: `LONGROAD2_PERF_TRACE=1` prints one line per frame. `thread_cpu` is
+  the game thread's CPU, lifted code and command recording together, and
+  `gl_thread` / `gl_wait` are the renderer's thread and the waits for it.
+  `total` includes `cmdbuf_flush`, which runs on the GL thread, so
+  `unaccounted` (`real_wall` - `total`) understates the game's own code.
   `docs/STATUS.md`, "Performance", has the method and the numbers.
 - CMake options: `HT2_X87_WINDOW` (pcrecomp 0006) and `HT2_LOCAL_REGS` are
   ON; turn one OFF to tell whether a bug comes from it.
@@ -241,9 +248,9 @@ Anything new in src/gfx must compile against `<GLES2/gl2.h>` alone.
 
 - Match the surrounding code: pcrecomp's comment style explains *why*, in
   full sentences, and keeps file headers that say what the file is for.
-- One shim module per Windows DLL (`ddraw7.c`, `d3d7.c`, `dinput.c`,
-  `msvfw32.c`, …), each exporting a `win32hle_shim` table listed in
-  `ht2_shims.h`.
+- One shim module per Windows DLL (`ddraw7.c`, `d3d7.c`, `dinput.c`, …), each
+  with a `ht2_<name>_register()` declared in `com_bridge.h` and called from
+  `ht2_shims_register()` in `misc.c`.
 - Only implement what the game is shown to call (a run stopping on it, or
   LongRoad2's traces). Don't build general Windows compatibility.
 - Generated or derived numbers go in `docs/STATUS.md` with the date and the
