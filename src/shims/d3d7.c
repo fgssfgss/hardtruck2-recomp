@@ -1,6 +1,6 @@
 /*
  * d3d7.c - Direct3D 7 for king.exe: LongRoad2's fixed-function-over-GLES
- * renderer (src/gfx/d3d7*.c, d3d7.c included below for its static methods),
+ * renderer (libgfx/src/d3d7*.c, d3d7.c included below for its static methods),
  * reached from the guest through com_bridge.h.
  *
  * Objects: IDirect3D7 (from IDirectDraw7::QueryInterface), IDirect3DDevice7,
@@ -11,7 +11,7 @@
  * guest memory, is rebuilt per call (strided_from_guest). Slot order and
  * argument counts are LongRoad2's, checked against its vtable structs below.
  */
-#include "../gfx/d3d7.c"
+#include "../../libgfx/src/d3d7.c"
 
 #include "com_bridge.h"
 

@@ -15,7 +15,7 @@
                                                                gfx_host.c    SDL window + input -> win32hle
                                                                     │
                                                                     ▼
-                                                    src/gfx/ (LongRoad2 @ bc5fd1d, src/gfx/README.md)
+                                                    libgfx/ (submodule; its README.md)
                                                       ddraw.c  d3d7*.c  render.c  gl_thread.c
                                                                     │
                                                               SDL2 + GLES 3.x / 2.0

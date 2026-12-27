@@ -56,4 +56,4 @@ Built and packaged, not yet run on a handheld. Watch for:
   is weaker. A hang or a glitch that only shows on ARM should be checked for
   this first.
 - **Speed**: the game draws at 1024x768, and the present scales that to
-  the screen. `LONGROAD2_FPS_LIMIT` (see the launcher) is the first knob.
+  the screen. `LIBGFX_FPS_LIMIT` (see the launcher) is the first knob.

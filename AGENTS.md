@@ -38,6 +38,10 @@ including aarch64, so no box86 is needed.
 - **pcrecomp changes are patches.** Change `../pcrecomp` only on a branch, and
   export each change to `patches/pcrecomp/NNNN-*.patch`
   (`git format-patch`). See `patches/pcrecomp/README.md`.
+- **The renderer is a submodule.** `libgfx/` is its own repository, shared with
+  nfs5-recomp. Change it there (commit in `libgfx/`, then commit the new
+  submodule revision here), list the change in `libgfx/README.md`, and test it
+  in both games.
 - Plain **C11** for everything hand-written. Build with **CMake + Ninja**.
 
 ## Layout
@@ -59,8 +63,6 @@ scripts/
   import_coverage.py which imports have a shim (src/shims, win32hle) and which don't
   pcrecomp_patches.sh  ../pcrecomp onto branch ht2 = base_commit + patches/pcrecomp
   package_port.sh    build-aarch64/ht2.aarch64 + port/ -> dist/hardtruck2.zip (PortMaster)
-  gfx_diff.sh        src/gfx against ../LongRoad2 (what we changed in the renderer)
-  ppm2png.py         frame dumps (LONGROAD2_FRAME_DUMP_DIR) to PNG
 src/host/main.c      the executable: maps C: to the install's parent, boots, runs
 src/hooks/           hand-written fronts for lifted functions (collide.c: collision-query cull)
 src/shims/           Win32 imports win32hle does not answer (registered FIRST, so they win)
@@ -74,7 +76,7 @@ src/shims/           Win32 imports win32hle does not answer (registered FIRST, s
   quartz.c           CLSID_FilterGraph: the MP3 music player (libmpg123 -> win32hle host stream)
   gfx_host.c/.h      the SDL/GLES window, SDL input -> win32hle, HT2_INPUT scripts
   pad.c/.h           the gamepad, read by ht2 itself; bindings from HT2_PAD_CONFIG (pad.txt)
-src/gfx/             LongRoad2's ddraw/d3d7/render/GL-thread, vendored + ported (its README.md)
+libgfx/              git submodule: DirectDraw 7 / Direct3D 7 over GLES, shared by both recomps (its README.md)
 docker/
   Dockerfile.aarch64 PortMaster's aarch64 builder image + libmpg123-dev
   build_aarch64.sh   the aarch64 build in it (qemu on x86) -> build-aarch64/
@@ -95,6 +97,7 @@ dist/                packaged port, gitignored
 ## Pipeline (from a clean checkout)
 
 ```sh
+git submodule update --init               # libgfx
 python3 -m venv .venv && .venv/bin/pip install capstone pefile unicorn
 ln -s ~/.wine/drive_c/HardTruck2 game
 scripts/pcrecomp_patches.sh               # ../pcrecomp on branch ht2 (our win32hle fixes)
@@ -125,16 +128,16 @@ hangs in `SDL_CreateWindow` (XWayland never maps the window), so use
 | env | what |
 |---|---|
 | `HT2_INPUT="8000:move:660,145;9000:key:13;10500:key:13;12000:key:13"` | scripted input, ms after the window opens, display-mode pixels: `click`, `move`, `key:VK` (`down` / `up` hold it), `pad:BTN,1` / `pad:BTN,0`, `axis:N,V`, `quit:0`. Those steps press Enter three times from the menu: into a race, parked at the start |
-| `LONGROAD2_FRAME_DUMP_DIR=dir LONGROAD2_FRAME_DUMP_EVERY=50` | every Nth presented frame as `gl_frame_N.ppm` (`scripts/ppm2png.py`); this is how to see the screen unattended |
-| `HT2_GLES=2` | a GLES 2.0 context, treated as a bare 2.0 driver (no extensions): exercises every fallback |
+| `LIBGFX_FRAME_DUMP_DIR=dir LIBGFX_FRAME_DUMP_EVERY=50` | every Nth presented frame as `gl_frame_N.ppm` (`libgfx/scripts/ppm2png.py`); this is how to see the screen unattended |
+| `LIBGFX_GLES=2` | a GLES 2.0 context, treated as a bare 2.0 driver (no extensions): exercises every fallback |
 | `HT2_TRACE=1` | one line per import and COM method (`[hle] IDirectDrawSurface7::Blt`): slow, and huge |
 | `HLE_FILETRACE=1`, `HLE_MSGTRACE=1`, `HLE_REGTRACE=1` | win32hle: file opens and lookups, messages, registry |
-| `LONGROAD2_DDRAW_TRACE=1`, `LONGROAD2_PERF_TRACE=1`, `LONGROAD2_NO_VSYNC`, `LONGROAD2_FPS_LIMIT` | LongRoad2's own switches, still in src/gfx |
+| `LIBGFX_DDRAW_TRACE=1`, `LIBGFX_PERF_TRACE=1`, `LIBGFX_NO_VSYNC`, `LIBGFX_FPS_LIMIT` | the renderer's own switches; all of them: `libgfx/README.md` |
 | `SDL_AUDIODRIVER=dummy` / `disk` (`SDL_DISKAUDIOFILE`) | no sound card / the mix to a file. **Silent on the speakers**: say so before using it on the user's desktop |
 | `SDL_VIDEODRIVER=offscreen` | a real GLES context with **no window**: renders, frame dumps and traces work, nothing appears on the user's desktop. Use it for rendering investigations (with `SDL_AUDIODRIVER=dummy` it is silent too) |
 | `SDL_VIDEODRIVER=dummy` | no window and no GL (the renderer fails to open; the game never reaches its menu) |
-| `HT2_PRESENT_TRACE=1` | per present: path, brightness, bound texture and its storage; `[gl]` texture/FBO lifecycle |
-| `HT2_PRESENT_RESET=1` | forget the GL state cache before each present (diagnostic) |
+| `LIBGFX_PRESENT_TRACE=1` | per present: path, brightness, bound texture and its storage; `[gl]` texture/FBO lifecycle |
+| `LIBGFX_PRESENT_RESET=1` | forget the GL state cache before each present (diagnostic) |
 
 | `HT2_NO_MUSIC=1` | quartz loads nothing |
 | `HT2_PROFILE=FILE` (`_DELAY=60`, `_SECONDS=30`, `_HZ=1000`) | built-in sampling profiler (`src/host/profiler.c`), for the device: per-thread CPU samples with PC, caller and the guest function, written to FILE when the time is up. `scripts/profile_report.py FILE --bin build-aarch64/ht2` (the unstripped twin of the shipped binary) |
@@ -169,8 +172,8 @@ Useful while iterating:
   `win32hle_trace` global (every import, by name).
 - Headless runs: `SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy` (renders).
   The offscreen surface keeps the first mode's size (640x480): set
-  `LONGROAD2_TARGET_RESOLUTION=1024x768` or race frame dumps look broken.
-- Speed: `LONGROAD2_PERF_TRACE=1` prints one line per frame. `thread_cpu` is
+  `LIBGFX_TARGET_RESOLUTION=1024x768` or race frame dumps look broken.
+- Speed: `LIBGFX_PERF_TRACE=1` prints one line per frame. `thread_cpu` is
   the game thread's CPU, lifted code and command recording together, and
   `gl_thread` / `gl_wait` are the renderer's thread and the waits for it.
   `total` includes `cmdbuf_flush`, which runs on the GL thread, so
@@ -227,10 +230,10 @@ Useful while iterating:
 ## LongRoad2: what to reuse, what not
 
 `../LongRoad2` runs this same king.exe in-process (its own PE loader + shims,
-32-bit, box86 on ARM). Its renderer is **vendored in `src/gfx/`** and reached
-through the COM bridge (`docs/HOST.md`). `src/gfx/README.md` lists every change
-made to it; `scripts/gfx_diff.sh` shows them. When LongRoad2 improves the
-renderer, merge from there and keep those changes.
+32-bit, box86 on ARM). Its renderer became **`libgfx/`**, reached through
+the COM bridge (`docs/HOST.md`). `libgfx/README.md` lists every change made to
+it; `libgfx/scripts/longroad2_diff.sh ../LongRoad2` shows them. When LongRoad2
+improves the renderer, merge from there and keep those changes.
 
 It is also the source of truth for **behaviour** elsewhere: `docs/api-surface/*.md`
 (the trace-derived API surface of king.exe), its winmm/dsound, msvfw32 and
@@ -241,7 +244,7 @@ Its **ABI is not reusable as is**: those are native stdcall functions in native
 vtables, taking host pointers. Port the logic and re-wrap it in the shim ABI.
 Constraints carried over: **SDL2 + GLES (3.x preferred, 2.0 supported), no
 desktop GL, nothing that needs X11/Wayland**, and shaders stay `#version 100`.
-Anything new in src/gfx must compile against `<GLES2/gl2.h>` alone.
+Anything new in libgfx must compile against `<GLES2/gl2.h>` alone.
 
 
 ## Conventions

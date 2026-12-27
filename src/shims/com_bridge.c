@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "com_bridge.h"
-#include "../gfx/gfx_mem.h"
+#include "gfx_mem.h"
 
 /* ---------------------------------------------------------------- gfx_mem.h */
 void *gfx_guest_alloc(size_t n) {

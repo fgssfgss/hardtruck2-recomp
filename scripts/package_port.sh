@@ -10,7 +10,7 @@
 #
 # No game material goes in: gamedata/ holds only its README. A screenshot of
 # the game is game material too, so it is not kept in git: pass one (a frame
-# dump through scripts/ppm2png.py), or put it at work/screenshot.png.
+# dump through libgfx/scripts/ppm2png.py), or put it at work/screenshot.png.
 
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"

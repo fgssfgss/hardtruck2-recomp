@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "com_bridge.h"
-#include "../gfx/gfx_mem.h"
+#include "gfx_mem.h"
 
 #define DI_OK               0u
 #define DIERR_DEVICENOTREG  0x80040154u

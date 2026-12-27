@@ -13,5 +13,5 @@ the game (GOG build). Everything generated from it stays local.
 * How to build and work on it: [AGENTS.md](AGENTS.md)
 * Where it is: [docs/STATUS.md](docs/STATUS.md)
 * How the runtime and the DirectX bridge work: [docs/HOST.md](docs/HOST.md)
-* The renderer, and what changed from LongRoad2: [src/gfx/README.md](src/gfx/README.md)
+* The renderer, and what changed from LongRoad2: [libgfx/README.md](libgfx/README.md)
 

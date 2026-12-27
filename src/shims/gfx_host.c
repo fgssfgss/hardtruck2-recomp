@@ -1,6 +1,6 @@
 /*
  * gfx_host.c - the window and input under the DirectDraw 7 / D3D7 bridge,
- * and the few LongRoad2 platform/kernel32 calls src/gfx/ makes.
+ * and the few LongRoad2 platform/kernel32 calls libgfx makes.
  *
  * LongRoad2 opened its window when the game showed its main window; here
  * win32hle owns the Win32 windows (with no display of their own), and the
@@ -16,9 +16,9 @@
 #include "win32hle.h"
 #include "gfx_host.h"
 #include "pad.h"
-#include "../gfx/render.h"
-#include "../gfx/platform.h"
-#include "../gfx/kernel32.h"
+#include "render.h"
+#include "platform.h"
+#include "kernel32.h"
 
 /* the messages fed to win32hle (each win32hle file defines its own, too) */
 #define WM_CLOSE       0x0010u

@@ -23,7 +23,7 @@
 #include <unistd.h>
 #include <mpg123.h>
 #include "com_bridge.h"
-#include "../gfx/gfx_mem.h"
+#include "gfx_mem.h"
 
 #define S_OK        0u
 #define E_NOTIMPL   0x80004001u

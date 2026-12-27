@@ -1,6 +1,6 @@
 /*
  * ddraw7.c - DirectDraw 7 for king.exe: LongRoad2's implementation
- * (src/gfx/ddraw.c, included below so its static methods are callable with
+ * (libgfx/src/ddraw.c, included below so its static methods are callable with
  * their real prototypes), reached from the guest through com_bridge.h.
  *
  * Imports:   DirectDrawCreateEx (DirectDrawEnumerateA stays win32hle's)
@@ -11,9 +11,9 @@
  * as LongRoad2's *_vtbl_t structs, whose stdcall argument counts this game
  * already proved). Slots LongRoad2 answers with its generic failure stay
  * failures here (com_fail[n], logged by name); a method the game turns out
- * to need gets a real body in src/gfx/ddraw.c and a slot shim here.
+ * to need gets a real body in libgfx/src/ddraw.c and a slot shim here.
  */
-#include "../gfx/ddraw.c"
+#include "../../libgfx/src/ddraw.c"
 
 #include "com_bridge.h"
 #include "gfx_host.h"

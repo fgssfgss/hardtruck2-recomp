@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "com_bridge.h"
-#include "../gfx/gfx_mem.h"
+#include "gfx_mem.h"
 
 #define DP_OK 0u
 

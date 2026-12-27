@@ -1,7 +1,7 @@
 /*
  * com_bridge.h - the guest side of the DirectDraw 7 / Direct3D 7 COM objects.
  *
- * The objects themselves are LongRoad2's (src/gfx/: ddraw.c, d3d7.c), plain C
+ * The objects themselves are libgfx's (ddraw.c, d3d7.c), plain C
  * structs in host memory. The guest never sees them. It holds a PROXY: a few
  * dwords in guest memory whose first dword is a guest vtable, and every slot
  * of that vtable is a registered win32hle shim ("IDirectDrawSurface7::Blt").

@@ -14,7 +14,7 @@ LongRoad2's renderer at `bc5fd1d`.
 | M4 | CRT startup → MFC → WinMain | **done** |
 | M5 | DirectDraw 7 → menus | **done**: main menu, Single Player screen, mouse input |
 | M6 | Direct3D 7 → in-game 3D | **done**: a new game loads and renders the cabin view at 1024x768 |
-| M6b | GLES 2.0 | **done**: menus and the race render the same with `HT2_GLES=2` (bare-2.0 fallbacks) |
+| M6b | GLES 2.0 | **done**: menus and the race render the same with `LIBGFX_GLES=2` (bare-2.0 fallbacks) |
 | M7a | Keyboard in the race | **done**: window activation (patch 0005) |
 | M7b | Sound effects (DirectSound) | **done**: win32hle's mixer, unchanged |
 | M7c | Music (DirectShow `CLSID_FilterGraph`) | **done**: `src/shims/quartz.c`, MP3 through libmpg123 |
@@ -56,13 +56,13 @@ And after it:
     came back for one flip buffer, that buffer's bind was skipped as
     "already bound", and it never got storage. Fixed in src/gfx (see its
     README). Found headless with `SDL_VIDEODRIVER=offscreen` and
-    `HT2_PRESENT_TRACE=1`.
+    `LIBGFX_PRESENT_TRACE=1`.
 
 ## Performance
 
 The RK3326 (4x Cortex-A35, Mali-G31) ran the first port about as slowly as
 LongRoad2 under box86, and loads were very slow. Measured on the desktop
-(x86-64), headless, the scripted run into a race: `LONGROAD2_PERF_TRACE=1`
+(x86-64), headless, the scripted run into a race: `LIBGFX_PERF_TRACE=1`
 per frame, HT2_TRACE call counts, and gdb stack samples of the main thread
 (perf's call graphs are refused here, but flat `perf record -e cycles:u`
 works; on the device, `HT2_PROFILE`).
@@ -143,20 +143,35 @@ FPUPRESERVE then, so D3D7 sets single precision) and 53-bit in fullscreen
 (0x1053 has it), so either precision works for it. It would be a large lift32
 change.
 
-The port caps at 30 fps (`LONGROAD2_FPS_LIMIT=30` in the launcher). Per-frame
+The port caps at 30 fps (`LIBGFX_FPS_LIMIT=30` in the launcher). Per-frame
 work is unchanged, so the work per second halves (2.45 to 1.19 G
 instructions/s here). The pacer wakes half a refresh before every second
-vblank, holds 33.3 ms (p95 34.3 ms), and paces only Flips, so loading
-screens are not slowed.
+vblank and holds 33.3 ms (p95 34.3 ms). Until 2026-12-26 it paced the loading
+screen too, which Flips ~550 times a level without drawing: New Game took
+21.4 s here capped and 5.0 s uncapped. Now only a frame that drew something
+is paced (5.1 s capped, race still 30 fps; pcrecomp 4dee329 plus the working
+tree's changes). Not yet measured on the RK3326, where a loading frame takes
+longer by itself and vsync still applies.
+
+win32hle is built at `-O2` since 2026-12-26 (it was `-O1`), for the A35's
+scheduling as above. On x86 the difference is below the run-to-run noise.
+
+State snapshots and uniform uploads go by part since 2026-12-26
+(libgfx/README.md; pcrecomp 4dee329 plus the working tree's changes). Parked
+race on the laptop, two runs each, old and new alternating: uniform calls per
+GL draw 9.9 -> 0.6, matrices 2.0 -> 0.15; user instructions per frame 46.3 ->
+43.7 M for the whole process (-5.5%), 3.39 -> 2.83 M on the GL thread (-16%),
+36.1 -> 35.7 M on the game thread (-1%; the copies were few instructions but
+cache traffic, which this does not count). Not measured on the RK3326.
 
 **On the RK3326** (2026-12-20, AmberELEC, a driven race of a minute or
-more, `LONGROAD2_PERF_TRACE=1 LONGROAD2_PERF_TRACE_NO_FINISH=1`, medians
+more, `LIBGFX_PERF_TRACE=1 LIBGFX_PERF_TRACE_NO_FINISH=1`, medians
 over all race frames; every run is a different drive, so ±10%):
 
 | build | frame | game thread CPU | blocked on the GL thread |
 |---|---|---|---|
 | A35 build (`-O2`, no PIE), 30 fps cap | 103 ms | 57 ms | 40 ms |
-| GL thread a FIFO, HUD/clears/present queued, targets prepared at record time (src/gfx/README.md) | 89 ms | 63 ms | 22 ms |
+| GL thread a FIFO, HUD/clears/present queued, targets prepared at record time (libgfx/README.md) | 89 ms | 63 ms | 22 ms |
 | command buffer a ring of 12 slots | 77 ms | 72 ms | 0 |
 | guest threads in parallel (`HT2_PARALLEL`), ARGB4444 textures uploaded as RGBA4444 | **65 ms** | 62 ms | 2.4 ms |
 
@@ -192,6 +207,10 @@ Next, in order:
    instructions each but go through ICALL, the lookup, shim_entry and the
    name bookkeeping. Calls through the IAT could bind straight to the shim.
 
+The renderer moved from `src/gfx/` to the `libgfx` submodule on 2026-12-27,
+and its environment variables from `LONGROAD2_*` to `LIBGFX_*`; this file uses
+the new names throughout.
+
 ## Numbers
 
 **king.exe**: 2,908,160 bytes, sha256 `4412a5f6…edd86`, MSVC 6.0, image base
@@ -220,8 +239,11 @@ except the 4 MSVFW32 `IC*` calls (`scripts/import_coverage.py --missing`).
   Music plays at full gain.
 
 
+- Quitting from a race sometimes crashes in the game's own cleanup
+  (`ICALL: unresolved VA 0x00002B40 from 0x005D2B10`, 2026-12-26): it deletes
+  an object whose vtable is already gone. Not understood yet.
 - No gamepad (DirectInput enumerates nothing). Keyboard and mouse go through messages.
 - The game writes `warn.log` / `aimsg.log` into the install, as on Windows.
 - Here, SDL's X11 backend hangs creating a window (an XWayland issue, outside
   this code); run with `SDL_VIDEODRIVER=wayland` on a Wayland desktop.
-- One run (work/blink5.log, with HT2_PRESENT_RESET defaulting on) died of SIGABRT with no message; not reproduced in 6 runs since. Watch for it.
+- One run (work/blink5.log, with LIBGFX_PRESENT_RESET defaulting on) died of SIGABRT with no message; not reproduced in 6 runs since. Watch for it.

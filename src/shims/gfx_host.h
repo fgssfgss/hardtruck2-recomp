@@ -1,5 +1,5 @@
 /*
- * gfx_host.h - the SDL2 + GLES window under src/gfx/, wired into win32hle:
+ * gfx_host.h - the SDL2 + GLES window under libgfx, wired into win32hle:
  * opened on the game's first display-mode change (or primary surface), its
  * SDL events fed to win32hle's message queue through the pump hook.
  */

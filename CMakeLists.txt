@@ -182,23 +182,17 @@ list(FILTER HLE_SOURCES EXCLUDE REGEX "_selftest\\.c$")
 add_library(win32hle STATIC ${HLE_SOURCES})
 target_include_directories(win32hle PUBLIC "${HLE}" "${RT32}" ${SDL2_INCLUDE_DIRS} ${SDL2TTF_INCLUDE_DIRS})
 target_compile_definitions(win32hle PUBLIC ${MEM_DEFS})
-target_compile_options(win32hle PRIVATE -O1 -Wno-unused-function -Wno-unused-but-set-variable
+target_compile_options(win32hle PRIVATE -O2 -Wno-unused-function -Wno-unused-but-set-variable
                        -fno-strict-aliasing)
 
-# ---- LongRoad2's DirectDraw 7 / Direct3D 7 over GLES (src/gfx/README.md) ---
-# ddraw.c and d3d7.c are not listed: src/shims/ddraw7.c and d3d7.c include
-# them, to call their static COM methods with the real prototypes.
-add_library(ht2_gfx STATIC
-  src/gfx/d3d7_cmdbuf.c
-  src/gfx/d3d7_shader.c
-  src/gfx/d3d7_d3d3_bridge.c
-  src/gfx/render.c
-  src/gfx/gl_thread.c
-  src/gfx/gl_state_cache.c
-  src/gfx/activity_sampler.c
-)
-target_include_directories(ht2_gfx PUBLIC src/gfx ${SDL2_INCLUDE_DIRS} ${GLES_INCLUDE_DIRS})
-target_compile_options(ht2_gfx PRIVATE -O2 -Wno-cast-function-type -fno-strict-aliasing)
+# ---- DirectDraw 7 / Direct3D 7 over GLES: the libgfx submodule --------------
+# (git submodule update --init). ddraw.c and d3d7.c are not in its target:
+# src/shims/ddraw7.c and d3d7.c include them, to call their static COM methods
+# with the real prototypes. -DLIBGFX_VERIFY_STATE=ON checks every draw.
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libgfx/CMakeLists.txt")
+  message(FATAL_ERROR "libgfx/ is empty: git submodule update --init")
+endif()
+add_subdirectory(libgfx)
 
 # ---- this project ----------------------------------------------------------
 add_executable(ht2
@@ -226,7 +220,7 @@ set_source_files_properties(src/shims/ddraw7.c src/shims/d3d7.c PROPERTIES
 target_link_directories(ht2 PRIVATE ${SDL2_LIBRARY_DIRS} ${SDL2TTF_LIBRARY_DIRS} ${GLES_LIBRARY_DIRS}
                         ${MPG123_LIBRARY_DIRS})
 target_sources(ht2 PRIVATE $<TARGET_OBJECTS:ht2_hooks>)
-target_link_libraries(ht2 PRIVATE ht2_gfx win32hle ht2_gen win32hle
+target_link_libraries(ht2 PRIVATE gfx win32hle ht2_gen win32hle
                       ${SDL2_LIBRARIES} ${SDL2TTF_LIBRARIES} ${GLES_LIBRARIES} ${MPG123_LIBRARIES}
                       Threads::Threads m dl rt)
 
